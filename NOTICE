@@ -1,0 +1,20 @@
+unrarun — Clean-room C++23 RAR decompressor
+License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+
+This project is an original C++23 implementation. It does NOT include or derive
+from official RARLAB UnRAR source code.
+
+Format specifications, bitstream details, and test verification references were
+studied from the following permissively licensed open-source projects (all
+compatible with GPL-3.0-or-later):
+
+1. rarchive (MIT License)
+   - Decoder architecture and RAR5 test fixtures used during local testing.
+
+2. rar-rs (BSD-2-Clause License, with portions ported from bitplane/rars under
+   Apache-2.0 License)
+   - RAR5/RAR7 format documentation, edge-case behavior, and differential
+     test archive generation.
+
+3. rardecode (BSD-2-Clause License, Copyright (c) 2015 Nicholas Waples)
+   - RAR5 bitstream and multi-volume cross-check reference.

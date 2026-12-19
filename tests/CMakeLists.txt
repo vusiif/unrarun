@@ -1,0 +1,37 @@
+function(unrarun_add_test target_name source_file)
+    add_executable(${target_name} ${source_file})
+    target_link_libraries(${target_name} PRIVATE unrarun::unrarun)
+    target_include_directories(${target_name} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/src
+    )
+    target_compile_definitions(${target_name} PRIVATE
+        UNRARUN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    )
+    set_target_properties(${target_name} PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(${target_name} PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wsign-conversion
+            -Wshadow
+        )
+    endif()
+    add_test(NAME ${target_name} COMMAND ${target_name})
+endfunction()
+
+unrarun_add_test(test_smoke unit/test_smoke.cpp)
+unrarun_add_test(test_core unit/test_core.cpp)
+unrarun_add_test(test_io unit/test_io.cpp)
+unrarun_add_test(test_crypto unit/test_crypto.cpp)
+unrarun_add_test(test_hardening unit/test_hardening.cpp)
+unrarun_add_test(test_rar5_unencrypted integration/test_rar5_unencrypted.cpp)
+unrarun_add_test(test_rar5_encrypted integration/test_rar5_encrypted.cpp)

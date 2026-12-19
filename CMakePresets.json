@@ -1,0 +1,83 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base-clang",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "UNRARUN_BUILD_TESTS": "ON",
+        "UNRARUN_BUILD_CLI": "ON"
+      }
+    },
+    {
+      "name": "debug-clang",
+      "displayName": "MSYS2 UCRT64 Clang Debug",
+      "inherits": "base-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "release-clang",
+      "displayName": "MSYS2 UCRT64 Clang Release",
+      "inherits": "base-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "ubsan-trap-clang",
+      "displayName": "MSYS2 UCRT64 Clang Debug + Trapping UBSan",
+      "inherits": "debug-clang",
+      "cacheVariables": {
+        "UNRARUN_ENABLE_UBSAN_TRAP": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "debug-clang",
+      "configurePreset": "debug-clang"
+    },
+    {
+      "name": "release-clang",
+      "configurePreset": "release-clang"
+    },
+    {
+      "name": "ubsan-trap-clang",
+      "configurePreset": "ubsan-trap-clang"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "debug-clang",
+      "configurePreset": "debug-clang",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "release-clang",
+      "configurePreset": "release-clang",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "ubsan-trap-clang",
+      "configurePreset": "ubsan-trap-clang",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

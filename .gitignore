@@ -1,0 +1,19 @@
+# Build outputs
+/build/
+/cmake-build-*/
+/out/
+
+# Local reference repositories (not part of unrarun git history)
+/third_party/
+
+# Editor / IDE / clangd caches
+/.cache/
+/.idea/
+/.vscode/
+compile_commands.json
+
+# OS & temporary artifacts
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db

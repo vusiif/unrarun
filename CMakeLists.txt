@@ -1,0 +1,107 @@
+cmake_minimum_required(VERSION 3.25)
+
+project(unrarun
+    VERSION 0.1.0
+    DESCRIPTION "Clean-room GPL-3.0-or-later C++23 RAR5/RAR7 decompressor"
+    LANGUAGES CXX
+)
+
+option(UNRARUN_BUILD_TESTS "Build unrarun unit and integration tests" ON)
+option(UNRARUN_BUILD_CLI "Build unrarun verification CLI" ON)
+option(UNRARUN_ENABLE_UBSAN_TRAP "Enable runtime-free trapping UBSan (Clang/GCC)" OFF)
+
+set(UNRARUN_HEADERS
+    include/unrarun/archive.hpp
+    include/unrarun/entry.hpp
+    include/unrarun/error.hpp
+    include/unrarun/options.hpp
+    include/unrarun/stream.hpp
+    include/unrarun/version.hpp
+    include/unrarun/unrarun.hpp
+)
+
+set(UNRARUN_SOURCES
+    src/archive/archive.cpp
+    src/core/error.cpp
+    src/core/huffman.cpp
+    src/core/safe_path.cpp
+    src/core/window.cpp
+    src/io/stream.cpp
+    src/io/volume_set.cpp
+    src/crypto/crc32.cpp
+    src/crypto/blake2sp.cpp
+    src/crypto/sha256.cpp
+    src/crypto/aes256.cpp
+    src/crypto/crypto_backend.cpp
+    src/crypto/rar5_crypto.cpp
+    src/format/rar5/decoder.cpp
+    src/format/rar5/filters.cpp
+    src/format/rar5/headers.cpp
+    src/format/rar5/rar5_reader.cpp
+    src/version.cpp
+)
+
+add_library(unrarun STATIC ${UNRARUN_HEADERS} ${UNRARUN_SOURCES})
+add_library(unrarun::unrarun ALIAS unrarun)
+
+target_compile_features(unrarun PUBLIC cxx_std_23)
+set_target_properties(unrarun PROPERTIES
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF
+)
+
+target_include_directories(unrarun
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+if(MSVC)
+    target_compile_options(unrarun PRIVATE /W4 /permissive- /utf-8)
+else()
+    target_compile_options(unrarun PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Wconversion
+        -Wsign-conversion
+        -Wshadow
+    )
+    target_compile_definitions(unrarun PRIVATE
+        $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
+    )
+    if(UNRARUN_ENABLE_UBSAN_TRAP)
+        target_compile_options(unrarun PUBLIC -fsanitize=undefined -fsanitize-trap=undefined)
+        target_link_options(unrarun PUBLIC -fsanitize=undefined -fsanitize-trap=undefined)
+    endif()
+endif()
+
+if(UNRARUN_BUILD_CLI)
+    add_executable(unrarun-cli src/cli/main.cpp)
+    target_link_libraries(unrarun-cli PRIVATE unrarun::unrarun)
+    set_target_properties(unrarun-cli PROPERTIES
+        CXX_STANDARD 23
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(unrarun-cli PRIVATE /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(unrarun-cli PRIVATE
+            -Wall
+            -Wextra
+            -Wpedantic
+            -Wconversion
+            -Wsign-conversion
+            -Wshadow
+        )
+    endif()
+endif()
+
+if(UNRARUN_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
