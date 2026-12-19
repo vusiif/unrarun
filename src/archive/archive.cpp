@@ -317,9 +317,27 @@ Result<std::vector<std::byte>> Archive::read_entry(std::size_t index, const Extr
     if (index >= all.size()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "entry index out of range"));
     }
-    const std::size_t reserve_bytes = (!all[index].size_unknown && all[index].unpacked_size <= (std::uint64_t{64} << 20))
-        ? static_cast<std::size_t>(all[index].unpacked_size)
-        : 0u;
+    const auto& entry = all[index];
+    const auto& lim = reader_->limits();
+    std::size_t reserve_bytes = 0;
+    if (!entry.is_directory && !entry.is_link && !entry.size_unknown) {
+        const bool exceeds_entry =
+            lim.max_entry_unpacked_bytes > 0 && entry.unpacked_size > lim.max_entry_unpacked_bytes;
+        const bool exceeds_total =
+            lim.max_total_unpacked_bytes > 0 && entry.unpacked_size > lim.max_total_unpacked_bytes;
+        if (!exceeds_entry && !exceeds_total) {
+            std::uint64_t cap = std::uint64_t{64} << 20;
+            if (lim.max_entry_unpacked_bytes > 0) {
+                cap = std::min(cap, lim.max_entry_unpacked_bytes);
+            }
+            if (lim.max_total_unpacked_bytes > 0) {
+                cap = std::min(cap, lim.max_total_unpacked_bytes);
+            }
+            if (entry.unpacked_size <= cap) {
+                reserve_bytes = static_cast<std::size_t>(entry.unpacked_size);
+            }
+        }
+    }
     VectorSink sink(reserve_bytes);
     if (auto r = reader_->extract_entry(index, sink, options); !r) {
         return std::unexpected(r.error());

@@ -854,4 +854,40 @@ TEST_CASE("mid_stream_cancellation_and_preserve_mtime") {
     }
 }
 
+TEST_CASE("read_entry_respects_unpacked_limits_without_overreserving") {
+    std::vector<std::byte> tiny_payload(16, std::byte{0x2A});
+    auto buf = make_rar5_prefix();
+    append_main_header(buf);
+    // Stored header claiming 50 MiB unpacked size (within old 64 MiB reserve threshold, above 4 KiB limit).
+    append_stored_file(buf, "claimed_50mb.bin", tiny_payload, std::uint64_t{50} << 20);
+    append_end_header(buf);
+
+    {
+        OpenOptions opts;
+        opts.limits.max_entry_unpacked_bytes = 4096;
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf), opts);
+        CHECK(arch.has_value());
+        auto res = arch->read_entry(0);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::LimitExceeded);
+    }
+
+    {
+        // Valid 8 KiB stored entry rejected cleanly when max_total_unpacked_bytes = 4 KiB.
+        std::vector<std::byte> eight_kb(8192, std::byte{0x33});
+        auto buf2 = make_rar5_prefix();
+        append_main_header(buf2);
+        append_stored_file(buf2, "eight_kb.bin", eight_kb);
+        append_end_header(buf2);
+
+        OpenOptions opts;
+        opts.limits.max_total_unpacked_bytes = 4096;
+        auto arch = Archive::open(std::make_shared<MemoryStream>(std::move(buf2)), opts);
+        CHECK(arch.has_value());
+        auto res = arch->read_entry(0);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::LimitExceeded);
+    }
+}
+
 UNRARUN_TEST_MAIN()
