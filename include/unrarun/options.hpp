@@ -30,6 +30,8 @@ struct DecodeLimits {
     std::uint32_t max_filter_block_bytes = std::uint32_t{4} << 20;
     /// Maximum queued filters per entry.
     std::size_t max_queued_filters = 8192;
+    /// Maximum memory allowed for RAR3/4 PPMd var.H sub-allocator arena in bytes (default 128 MiB).
+    std::size_t max_ppmd_memory_bytes = std::size_t{128} << 20;
     /// Maximum archive entry path byte length for safe extraction.
     std::size_t max_path_bytes = 4096;
     /// Maximum archive entry directory nesting depth for safe extraction.

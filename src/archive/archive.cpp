@@ -3,6 +3,7 @@
 
 #include "core/safe_path.hpp"
 #include "format/format_reader.hpp"
+#include "format/rar4/rar4_reader.hpp"
 #include "format/rar5/rar5_reader.hpp"
 #include "io/volume_set.hpp"
 
@@ -224,9 +225,11 @@ Result<Archive> Archive::open(const std::filesystem::path& path, const OpenOptio
         return std::unexpected(sig.error());
     }
     if (sig->format == detail::DetectedFormat::Rar4) {
-        return std::unexpected(make_error(
-            ErrorCode::UnsupportedFormat,
-            "RAR 1.5-4.x (RAR4) archives are planned for v2; v1 supports RAR5/RAR7"));
+        auto rar4 = detail::Rar4Reader::open_file(path, std::move(*fs), sig->offset, options);
+        if (!rar4) {
+            return std::unexpected(rar4.error());
+        }
+        return Archive(std::move(*rar4));
     }
 
     auto rar5 = detail::Rar5Reader::open_file(path, std::move(*fs), sig->offset, options);
@@ -248,9 +251,11 @@ Result<Archive> Archive::open(std::shared_ptr<SeekableStream> stream, const Open
         return std::unexpected(sig.error());
     }
     if (sig->format == detail::DetectedFormat::Rar4) {
-        return std::unexpected(make_error(
-            ErrorCode::UnsupportedFormat,
-            "RAR 1.5-4.x (RAR4) archives are planned for v2; v1 supports RAR5/RAR7"));
+        auto rar4 = detail::Rar4Reader::open_stream(std::move(stream), sig->offset, options);
+        if (!rar4) {
+            return std::unexpected(rar4.error());
+        }
+        return Archive(std::move(*rar4));
     }
 
     auto rar5 = detail::Rar5Reader::open_stream(std::move(stream), sig->offset, options);
@@ -258,6 +263,13 @@ Result<Archive> Archive::open(std::shared_ptr<SeekableStream> stream, const Open
         return std::unexpected(rar5.error());
     }
     return Archive(std::move(*rar5));
+}
+
+ArchiveFormat Archive::format() const noexcept {
+    if (!reader_) {
+        return ArchiveFormat::Rar5;
+    }
+    return reader_->format();
 }
 
 std::span<const EntryInfo> Archive::entries() const noexcept {

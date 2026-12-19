@@ -42,6 +42,7 @@ void print_usage() {
         << "  -p<password>        Supply decryption password inline\n"
         << "  -p-                 Read decryption password line from stdin\n"
         << "  --max-dict <bytes>  Maximum allowed dictionary size\n"
+        << "  --max-ppmd <bytes>  Maximum allowed PPMd arena size (RAR3/4)\n"
         << "  --max-entry <bytes> Maximum allowed unpacked bytes per entry\n"
         << "  --max-total <bytes> Maximum allowed total unpacked bytes\n"
         << "  -f                  Overwrite existing destination files (x only)\n"
@@ -223,7 +224,7 @@ int main(int argc, char* argv[]) {
                 set_password(args[++i]);
             } else if (arg.starts_with("-p") && arg.size() > 2) {
                 set_password(std::string(arg.substr(2)));
-            } else if (arg == "--max-dict" || arg == "--max-entry" || arg == "--max-total") {
+            } else if (arg == "--max-dict" || arg == "--max-ppmd" || arg == "--max-entry" || arg == "--max-total") {
                 if (i + 1 >= args.size()) {
                     std::cerr << "Error: missing argument for " << arg << "\n";
                     return EXIT_FAILURE;
@@ -236,6 +237,8 @@ int main(int argc, char* argv[]) {
                 }
                 if (arg == "--max-dict") {
                     open_opts.limits.max_dictionary_bytes = val;
+                } else if (arg == "--max-ppmd") {
+                    open_opts.limits.max_ppmd_memory_bytes = static_cast<std::size_t>(val);
                 } else if (arg == "--max-entry") {
                     open_opts.limits.max_entry_unpacked_bytes = val;
                 } else {
@@ -274,7 +277,9 @@ int main(int argc, char* argv[]) {
         auto& arch = *arch_res;
 
         if (cmd == "l") {
-            std::cout << "Volumes: " << arch.volume_count()
+            const char* fmt_name = (arch.format() == unrarun::ArchiveFormat::Rar4) ? "RAR4" : "RAR5";
+            std::cout << "Format: " << fmt_name
+                      << " | Volumes: " << arch.volume_count()
                       << " | Solid: " << (arch.is_solid() ? "yes" : "no")
                       << " | Encrypted headers: " << (arch.has_encrypted_headers() ? "yes" : "no")
                       << "\n";

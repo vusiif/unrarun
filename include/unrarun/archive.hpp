@@ -19,7 +19,13 @@ namespace detail {
 class FormatReader;
 }
 
-/// Unified RAR archive reader facade (v1 supports RAR5/RAR7; designed for pluggable v2 formats).
+/// Detected container format of an opened archive.
+enum class ArchiveFormat : std::uint8_t {
+    Rar5 = 0,
+    Rar4 = 1,
+};
+
+/// Unified RAR archive reader facade supporting RAR5/RAR7 and RAR 1.5-4.x.
 ///
 /// Thread safety: A single `Archive` instance is not thread-safe for concurrent extraction calls;
 /// `entries()` returns a span valid for the lifetime of the `Archive` (until moved-from or destroyed).
@@ -40,6 +46,7 @@ public:
     Archive(Archive&&) noexcept;
     Archive& operator=(Archive&&) noexcept;
 
+    [[nodiscard]] ArchiveFormat format() const noexcept;
     [[nodiscard]] std::span<const EntryInfo> entries() const noexcept;
     [[nodiscard]] std::size_t volume_count() const noexcept;
     [[nodiscard]] bool is_solid() const noexcept;

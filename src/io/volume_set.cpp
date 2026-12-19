@@ -57,7 +57,20 @@ Result<SignatureMatch> scan_rar_signature(
         return std::unexpected(total_size_res.error());
     }
     const std::uint64_t total_size = *total_size_res;
+    if (total_size < 4u) {
+        return std::unexpected(make_error(ErrorCode::NotRarArchive, "input smaller than RAR signature"));
+    }
+
+    constexpr std::array<std::byte, 4> kRar13Signature = {
+        std::byte{0x52}, std::byte{0x45}, std::byte{0x7E}, std::byte{0x5E},
+    };
     if (total_size < kRar4Signature.size()) {
+        std::array<std::byte, 4> head{};
+        auto r = stream.read(head);
+        if (r && *r == 4u && std::memcmp(head.data(), kRar13Signature.data(), 4u) == 0) {
+            return std::unexpected(make_error(
+                ErrorCode::UnsupportedFormat, "RAR 1.3/1.4 (RE~^) legacy archives are unsupported"));
+        }
         return std::unexpected(make_error(ErrorCode::NotRarArchive, "input smaller than RAR signature"));
     }
 
@@ -83,6 +96,7 @@ Result<SignatureMatch> scan_rar_signature(
     std::uint64_t file_offset = 0;
     std::size_t carry = 0;
     std::size_t scanned = 0;
+    bool starts_with_rar13 = false;
 
     while (scanned < scan_limit) {
         const std::size_t to_read = std::min(kChunk, scan_limit - scanned);
@@ -94,6 +108,10 @@ Result<SignatureMatch> scan_rar_signature(
             break;
         }
         const std::size_t valid = carry + *got_res;
+        if (file_offset == 0 && scanned == 0 && valid >= kRar13Signature.size() &&
+            std::memcmp(buf.data(), kRar13Signature.data(), kRar13Signature.size()) == 0) {
+            starts_with_rar13 = true;
+        }
         const std::size_t max_i = allow_sfx ? valid : std::size_t{1};
 
         for (std::size_t i = 0; i < max_i; ++i) {
@@ -126,6 +144,10 @@ Result<SignatureMatch> scan_rar_signature(
         carry = keep;
     }
 
+    if (starts_with_rar13) {
+        return std::unexpected(make_error(
+            ErrorCode::UnsupportedFormat, "RAR 1.3/1.4 (RE~^) legacy archives are unsupported"));
+    }
     return std::unexpected(make_error(ErrorCode::NotRarArchive, "RAR signature not found"));
 }
 

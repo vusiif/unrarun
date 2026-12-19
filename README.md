@@ -1,21 +1,24 @@
 # unrarun
 
-Clean-room, **GPL-3.0-or-later** C++23 RAR5 / RAR7 decompression library with full decryption support and zero external runtime dependencies.
+Clean-room, **GPL-3.0-or-later** C++23 RAR 1.5–4.x and RAR5 / RAR7 decompression library with full decryption support, thin C11 ABI, and zero external runtime dependencies.
 
-## Features (v1)
+## Features (v2)
 
-- **Formats**: RAR5 (v0) and RAR7 (v1, including 80-symbol distance tables and intermediate dictionary sizes), decompression only.
-- **Compression**: Stored (method 0) and LZSS + Huffman (methods 1–5), `DELTA` / `E8` / `E8E9` / `ARM` post-decode filters, solid archives, and SFX prefix scanning.
-- **Encryption**: Built-in portable C++23 `AES-256-CBC`, `SHA-256`, `HMAC-SHA256`, `PBKDF2-HMAC-SHA256` (behind a minimal internal `CryptoBackend` seam) with KDF key caching, per-file encryption (`-p`), encrypted headers (`-hp`), fast `verify_password()`, and tweaked CRC32 / BLAKE2sp checksums.
-- **Multi-volume**: `.partN.rar` and `.rar/.r00/.r01` sets, including opening from a middle volume and split encrypted files.
-- **Safety**: `std::expected`-based error handling, configurable `DecodeLimits` (dictionary cap, unpacked size cap, KDF iteration cap, filter block cap), cooperative cancellation, and path-traversal / Windows reserved-name extraction defenses.
-- **Portability**: Strictly standard C++23 (`CMAKE_CXX_EXTENSIONS OFF`, no GNU/Clang extensions) for clean source integration under both Clang/GCC and MSVC.
+- **Formats**:
+  - **RAR5 (v0) & RAR7 (v1)**: Stored (method 0), LZSS + Huffman (methods 1–5), 80-symbol distance tables, intermediate dictionary sizes, `DELTA` / `E8` / `E8E9` / `ARM` post-decode filters, BLAKE2sp & tweaked CRC32 checksums, solid archives, and SFX prefix scanning.
+  - **RAR 1.5–4.x (RAR4 / RAR3 / RAR 2.0 / RAR 1.5)**: CRC16 block parsing, 64-bit sizes, DOS & `0x1000` extended timestamps, `0x200` Unicode filenames, `unpack29` (LZ + bounds-checked flat-arena PPMd var.H), native fast paths for all 6 standard filters (`E8`, `E8E9`, `ITANIUM`, `DELTA`, `RGB`, `AUDIO`; custom RarVM bytecode is intentionally rejected for security), `unpack20` (LZ + multichannel audio), and `unpack15` (adaptive LZ). Legacy RAR 1.3/1.4 (`RE~^`) is explicitly rejected with `UnsupportedFormat`.
+- **Encryption**:
+  - Built-in portable C++23 `AES-256-CBC`, `AES-128-CBC`, `SHA-256`, `HMAC-SHA256`, `PBKDF2-HMAC-SHA256`, and `SHA-1` behind an internal `CryptoBackend` seam, with HMAC-tagged LRU KDF caches (`Rar5KdfCache`, `Rar4KdfCache`) and `secure_zero` key wiping.
+  - Full per-file encryption (`-p`) and encrypted headers (`-hp`) for both RAR5/RAR7 and RAR3/4 (including RAR4's `>= 64`-byte password block-rewrite quirk), plus legacy RAR 1.5 / 2.0 ciphers and `verify_password()`.
+- **Multi-volume**: `.partN.rar` and `.rar/.r00/.r01` sets for both RAR4 and RAR5, including opening from a middle volume and split encrypted files.
+- **Safety**: `std::expected`-based error handling, configurable `DecodeLimits` (dictionary cap, PPMd arena cap, unpacked size caps, KDF iteration cap, filter block/queue caps), cooperative cancellation, and path-traversal / NTFS junction / Windows reserved-name extraction defenses.
+- **C11 ABI**: Thin, exception-trapping `include/unrarun/unrarun_c.h` C11 header over the unified C++23 API.
+- **Portability**: Strictly standard C++23 (`CMAKE_CXX_EXTENSIONS OFF`, no GNU/Clang extensions) for clean source integration under Clang, GCC, and MSVC.
 
-### Planned for v2
+### Planned for v2.1
 
-- RAR 2.9–4.x (RAR3/4: LZ, PPMd var.H, RarVM filters, SHA-1 KDF, AES-128-CBC)
-- Legacy RAR 1.5 / 2.0
-- Thin C11 ABI wrapper (`unrarun_c.h`) over the stabilized C++23 API
+- Non-solid multi-threaded parallel decompression
+- Optional SIMD hardware acceleration (`AES-NI` / `SHA-NI`) behind `CryptoBackend`
 
 ## Build & Test
 
@@ -38,7 +41,7 @@ add_subdirectory(unrarun)
 target_link_libraries(my_app PRIVATE unrarun::unrarun)
 ```
 
-## Quick Example
+## Quick Example (C++23)
 
 ```cpp
 #include <unrarun/unrarun.hpp>
@@ -51,6 +54,23 @@ if (!archive) {
     // inspect archive.error().code / message
 }
 auto bytes = archive->read_entry(0);
+```
+
+## Quick Example (C11)
+
+```c
+#include <unrarun/unrarun_c.h>
+
+unrarun_open_options_t opts;
+unrarun_open_options_init(&opts);
+opts.password = "secret";
+
+unrarun_archive_t* arch = NULL;
+unrarun_error_t err = {0};
+if (unrarun_archive_open_file("sample.rar", &opts, &arch, &err) == UNRARUN_OK) {
+    unrarun_archive_test_all(arch, NULL, &err);
+    unrarun_archive_close(arch);
+}
 ```
 
 ## License

@@ -4,9 +4,9 @@
 #include <unrarun/unrarun.hpp>
 
 TEST_CASE("version_string_matches_constants") {
-    CHECK_EQ(unrarun::version_string(), "0.1.0");
+    CHECK_EQ(unrarun::version_string(), "0.2.0");
     CHECK_EQ(unrarun::kVersionMajor, 0u);
-    CHECK_EQ(unrarun::kVersionMinor, 1u);
+    CHECK_EQ(unrarun::kVersionMinor, 2u);
     CHECK_EQ(unrarun::kVersionPatch, 0u);
 }
 

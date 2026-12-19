@@ -38,6 +38,8 @@ struct EntryInfo {
     std::optional<std::int64_t> mtime_unix_seconds;
     /// Sub-second nanoseconds [0, 999'999'999] accompanying `mtime_unix_seconds`.
     std::uint32_t mtime_nanoseconds = 0;
+    /// Legacy MS-DOS packed modification timestamp (local time), when present (RAR 1.5-4.x).
+    std::optional<std::uint32_t> dos_time;
 
     std::optional<std::uint32_t> crc32;
     std::optional<std::array<std::uint8_t, 32>> blake2sp;

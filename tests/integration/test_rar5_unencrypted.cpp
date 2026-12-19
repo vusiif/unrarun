@@ -126,13 +126,14 @@ TEST_CASE("rar5_sfx_prefix_in_memory_stream") {
     CHECK(arch_res->test_all().has_value());
 }
 
-TEST_CASE("rar4_archive_reports_unsupported_format_in_v1") {
+TEST_CASE("rar4_archive_opens_with_rar4_format") {
     const auto rar4_path = unrarun::test::rarchive_data_dir() / "rar4" / "lz.rar";
     if (!std::filesystem::exists(rar4_path)) return;
 
     auto res = Archive::open(rar4_path);
-    CHECK(!res.has_value());
-    CHECK_EQ(res.error().code, ErrorCode::UnsupportedFormat);
+    CHECK(res.has_value());
+    CHECK_EQ(res->format(), ArchiveFormat::Rar4);
+    CHECK(res->test_all().has_value());
 }
 
 TEST_CASE("rar5_extract_all_with_unicode_filenames") {

@@ -18,6 +18,7 @@ class FormatReader {
 public:
     virtual ~FormatReader() = default;
 
+    [[nodiscard]] virtual ArchiveFormat format() const noexcept = 0;
     [[nodiscard]] virtual std::span<const EntryInfo> entries() const noexcept = 0;
     [[nodiscard]] virtual std::size_t volume_count() const noexcept = 0;
     [[nodiscard]] virtual bool is_solid() const noexcept = 0;

@@ -39,6 +39,7 @@ public:
         const OpenOptions& options,
         const CryptoBackend& crypto = default_crypto_backend());
 
+    [[nodiscard]] ArchiveFormat format() const noexcept override { return ArchiveFormat::Rar5; }
     [[nodiscard]] std::span<const EntryInfo> entries() const noexcept override { return entries_; }
     [[nodiscard]] std::size_t volume_count() const noexcept override { return volumes_.volume_count(); }
     [[nodiscard]] bool is_solid() const noexcept override { return is_solid_; }

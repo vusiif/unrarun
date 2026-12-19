@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(unrarun
-    VERSION 0.1.0
-    DESCRIPTION "Clean-room GPL-3.0-or-later C++23 RAR5/RAR7 decompressor"
+    VERSION 0.2.0
+    DESCRIPTION "Clean-room GPL-3.0-or-later C++23 RAR 1.5-4.x and RAR5/RAR7 decompressor"
     LANGUAGES CXX
 )
 
@@ -18,10 +18,12 @@ set(UNRARUN_HEADERS
     include/unrarun/stream.hpp
     include/unrarun/version.hpp
     include/unrarun/unrarun.hpp
+    include/unrarun/unrarun_c.h
 )
 
 set(UNRARUN_SOURCES
     src/archive/archive.cpp
+    src/c_api/unrarun_c.cpp
     src/core/error.cpp
     src/core/huffman.cpp
     src/core/safe_path.cpp
@@ -30,10 +32,21 @@ set(UNRARUN_SOURCES
     src/io/volume_set.cpp
     src/crypto/crc32.cpp
     src/crypto/blake2sp.cpp
+    src/crypto/sha1.cpp
     src/crypto/sha256.cpp
+    src/crypto/aes128.cpp
     src/crypto/aes256.cpp
     src/crypto/crypto_backend.cpp
+    src/crypto/rar4_crypto.cpp
     src/crypto/rar5_crypto.cpp
+    src/crypto/rar_legacy_crypto.cpp
+    src/format/rar4/headers.cpp
+    src/format/rar4/filters.cpp
+    src/format/rar4/ppmd.cpp
+    src/format/rar4/unpack15.cpp
+    src/format/rar4/unpack20.cpp
+    src/format/rar4/unpack29.cpp
+    src/format/rar4/rar4_reader.cpp
     src/format/rar5/decoder.cpp
     src/format/rar5/filters.cpp
     src/format/rar5/headers.cpp
@@ -113,6 +126,7 @@ if(UNRARUN_BUILD_CLI)
 endif()
 
 if(UNRARUN_BUILD_TESTS)
+    enable_language(C)
     enable_testing()
     add_subdirectory(tests)
 endif()
