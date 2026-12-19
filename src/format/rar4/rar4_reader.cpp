@@ -301,9 +301,28 @@ private:
     std::size_t len_ = 0;
 };
 
-[[nodiscard]] Error map_encrypted_decode_error(bool encrypted, Error err) {
-    if (encrypted && (err.code == ErrorCode::CorruptData || err.code == ErrorCode::ChecksumMismatch)) {
+[[nodiscard]] Error map_encrypted_decode_error(
+    bool encrypted,
+    Error err,
+    bool output_limit_hit,
+    const DecodeLimits& limits) {
+    if (!encrypted) {
+        return err;
+    }
+    if (err.code == ErrorCode::CorruptData ||
+        err.code == ErrorCode::ChecksumMismatch ||
+        err.code == ErrorCode::UnsupportedFeature) {
         return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
+    }
+    if (err.code == ErrorCode::LimitExceeded && !output_limit_hit) {
+        const bool is_dict_limit = err.message.find("dictionary") != std::string::npos;
+        const bool default_internal_caps =
+            limits.max_ppmd_memory_bytes >= (std::size_t{128} << 20) &&
+            limits.max_filter_block_bytes >= (std::uint32_t{1} << 20) &&
+            limits.max_queued_filters >= 1024u;
+        if (!is_dict_limit && default_internal_caps) {
+            return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
+        }
     }
     return err;
 }
@@ -1073,12 +1092,14 @@ VoidResult Rar4Reader::decode_single_member(
 
     std::uint32_t crc = 0u;
     const bool check_crc = options.verify_checksum && entry.crc32.has_value();
+    bool output_limit_hit = false;
 
     auto on_output = [&](std::span<const std::uint8_t> chunk) -> VoidResult {
         if (total_decoded_budget != nullptr && options_.limits.max_total_unpacked_bytes > 0u) {
             const std::uint64_t limit = options_.limits.max_total_unpacked_bytes;
             const auto n = static_cast<std::uint64_t>(chunk.size());
             if (n > limit || *total_decoded_budget > limit - n) {
+                output_limit_hit = true;
                 return std::unexpected(make_error(
                     ErrorCode::LimitExceeded,
                     "total decoded bytes exceed DecodeLimits::max_total_unpacked_bytes"));
@@ -1115,13 +1136,16 @@ VoidResult Rar4Reader::decode_single_member(
     }
 
     if (!dec_res) {
-        return std::unexpected(map_encrypted_decode_error(entry.is_encrypted, std::move(dec_res.error())));
+        return std::unexpected(map_encrypted_decode_error(
+            entry.is_encrypted, std::move(dec_res.error()), output_limit_hit, options_.limits));
     }
 
     if (check_crc && crc != *entry.crc32) {
         return std::unexpected(map_encrypted_decode_error(
             entry.is_encrypted,
-            make_error(ErrorCode::ChecksumMismatch, "RAR4 CRC32 mismatch for entry: " + entry.name)));
+            make_error(ErrorCode::ChecksumMismatch, "RAR4 CRC32 mismatch for entry: " + entry.name),
+            false,
+            options_.limits));
     }
     return {};
 }

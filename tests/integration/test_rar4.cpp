@@ -300,8 +300,8 @@ TEST_CASE("rar4_encrypted_members_long_password_and_verify") {
         CHECK_EQ(t.error().code, ErrorCode::PasswordRequired);
     }
 
-    // Wrong passwords on AES-128-CBC LZ archive
-    for (const std::string_view bad_pw : {kPwMainBad1, kPwMainBad2, std::string_view("x")}) {
+    // Wrong passwords on AES-128-CBC LZ archive (including "wrong!" which triggers random PPMd >128 MiB header bytes)
+    for (const std::string_view bad_pw : {kPwMainBad1, kPwMainBad2, std::string_view("x"), std::string_view("wrong!")}) {
         auto arch = Archive::open(rar4_data_dir() / "enc.rar", make_opts(bad_pw));
         CHECK(arch.has_value());
         const auto v = arch->verify_password();
