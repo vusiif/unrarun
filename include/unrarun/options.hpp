@@ -12,9 +12,9 @@ namespace unrarun {
 struct DecodeLimits {
     /// Maximum allowed dictionary size in bytes (default 256 MiB; RAR7 allows larger).
     std::uint64_t max_dictionary_bytes = std::uint64_t{256} << 20;
-    /// Maximum allowed uncompressed size per entry (0 = unlimited).
+    /// Maximum allowed uncompressed size per entry (0 = unlimited; set a finite cap for untrusted archives).
     std::uint64_t max_entry_unpacked_bytes = 0;
-    /// Maximum allowed total uncompressed bytes across an archive extraction (0 = unlimited).
+    /// Maximum allowed total uncompressed bytes across an archive extraction (0 = unlimited; set a finite cap for untrusted archives).
     std::uint64_t max_total_unpacked_bytes = 0;
     /// Maximum allowed entries parsed from archive headers.
     std::size_t max_entries = 1000000;
@@ -41,6 +41,8 @@ struct OpenOptions {
     DecodeLimits limits{};
     bool allow_sfx = true;
     bool open_volumes = true;
+    /// Optional cooperative cancellation flag polled during signature scan and header parsing.
+    const std::atomic<bool>* cancel_flag = nullptr;
 };
 
 struct ExtractOptions {

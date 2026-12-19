@@ -60,7 +60,7 @@ void apply_delta(
     if (ch == 0 || data.empty()) {
         return;
     }
-    scratch.assign(data.size(), 0u);
+    scratch.resize(data.size());
     std::size_t src = 0;
     for (std::size_t c = 0; c < ch; ++c) {
         std::uint8_t prev = 0;

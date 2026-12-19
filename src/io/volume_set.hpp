@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace unrarun::detail {
@@ -73,8 +74,11 @@ struct DataSlice {
 /// Manages one or more archive volume streams (either a single caller-supplied stream or disk volumes).
 class VolumeSet {
 public:
+    static constexpr std::size_t kMaxOpenVolumes = 16;
+
     explicit VolumeSet(std::shared_ptr<SeekableStream> single_stream);
     explicit VolumeSet(std::vector<std::filesystem::path> volume_paths);
+    VolumeSet(std::vector<std::filesystem::path> volume_paths, std::unique_ptr<FileStream> initial_stream);
 
     [[nodiscard]] std::size_t volume_count() const noexcept;
     [[nodiscard]] Result<SeekableStream*> volume(std::uint32_t index);
@@ -86,6 +90,9 @@ private:
     std::shared_ptr<SeekableStream> single_;
     std::vector<std::filesystem::path> paths_;
     std::vector<std::unique_ptr<FileStream>> open_files_;
+    std::vector<std::uint64_t> last_used_;
+    std::uint64_t access_seq_ = 0;
+    std::size_t open_count_ = 0;
 };
 
 /// Sequential reader over an ordered list of `DataSlice` ranges spanning one or more volumes.

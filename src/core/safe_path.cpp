@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/safe_path.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <string>
 
@@ -10,28 +8,41 @@ namespace unrarun::detail {
 
 namespace {
 
+constexpr char ascii_upper(char ch) noexcept {
+    return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
+}
+
 bool is_windows_reserved_name(std::string_view component) noexcept {
     const auto dot = component.find('.');
     std::string_view stem = (dot == std::string_view::npos) ? component : component.substr(0, dot);
     while (!stem.empty() && stem.back() == ' ') {
         stem.remove_suffix(1);
     }
-    if (stem.empty() || stem.size() > 4) {
+    if (stem.empty() || stem.size() > 7) {
         return false;
     }
 
     std::string upper;
     upper.reserve(stem.size());
-    for (char ch : stem) {
-        upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+    for (const char ch : stem) {
+        upper.push_back(ascii_upper(ch));
     }
 
-    if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL") {
+    if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" ||
+        upper == "CONIN$" || upper == "CONOUT$") {
         return true;
     }
-    if (upper.size() == 4 && (upper.starts_with("COM") || upper.starts_with("LPT")) &&
-        upper[3] >= '1' && upper[3] <= '9') {
-        return true;
+    if (upper.starts_with("COM") || upper.starts_with("LPT")) {
+        if (upper.size() == 4 && upper[3] >= '0' && upper[3] <= '9') {
+            return true;
+        }
+        // UTF-8 superscript digits: ¹ (U+00B9), ² (U+00B2), ³ (U+00B3)
+        if (upper.size() == 5 && static_cast<std::uint8_t>(upper[3]) == 0xC2u) {
+            const auto b = static_cast<std::uint8_t>(upper[4]);
+            if (b == 0xB9u || b == 0xB2u || b == 0xB3u) {
+                return true;
+            }
+        }
     }
     return false;
 }

@@ -4,13 +4,21 @@
 #include "core/endian.hpp"
 #include "core/safe_path.hpp"
 #include "crypto/crc32.hpp"
+#include "format/rar5/decoder.hpp"
 
 #include <unrarun/unrarun.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -74,17 +82,27 @@ void append_stored_file(
     std::string_view name,
     std::span<const std::byte> payload,
     std::uint64_t override_unpacked = UINT64_MAX,
-    std::uint64_t comp_info = 0) {
+    std::uint64_t comp_info = 0,
+    std::optional<std::uint32_t> override_crc = std::nullopt,
+    std::optional<std::uint32_t> mtime_unix = std::nullopt,
+    std::uint64_t extra_block_flags = 0) {
     const std::uint64_t unp = (override_unpacked == UINT64_MAX) ? payload.size() : override_unpacked;
-    const std::uint32_t crc = crc32_bytes(payload);
+    const std::uint32_t crc = override_crc.value_or(crc32_bytes(payload));
 
     std::vector<std::byte> body;
     append_vint(body, 2);
-    append_vint(body, 0x02); // data area
+    append_vint(body, 0x02 | extra_block_flags); // data area (+ optional split flags)
     append_vint(body, payload.size());
-    append_vint(body, 0x04); // CRC32 present
+    std::uint64_t fflags = 0x04; // CRC32 present
+    if (mtime_unix.has_value()) {
+        fflags |= 0x02; // Unix mtime present
+    }
+    append_vint(body, fflags);
     append_vint(body, unp);
     append_vint(body, 0); // attributes
+    if (mtime_unix.has_value()) {
+        append_le32(body, *mtime_unix);
+    }
     append_le32(body, crc);
     append_vint(body, comp_info);
     append_vint(body, 0); // host_os
@@ -93,6 +111,153 @@ void append_stored_file(
 
     append_rar5_block(archive, body);
     archive.insert(archive.end(), payload.begin(), payload.end());
+}
+
+void append_encrypt_header(std::vector<std::byte>& archive, std::uint8_t kdf_log = 4) {
+    std::vector<std::byte> body;
+    append_vint(body, 4); // kRar5HeaderEncrypt
+    append_vint(body, 0);
+    append_vint(body, 0); // version 0
+    append_vint(body, 0); // eflags 0
+    body.push_back(static_cast<std::byte>(kdf_log));
+    for (int i = 0; i < 16; ++i) {
+        body.push_back(std::byte{0x22});
+    }
+    append_rar5_block(archive, body);
+}
+
+class MemoryPackedInput final : public PackedInput {
+public:
+    explicit MemoryPackedInput(std::vector<std::byte> data) : data_(std::move(data)) {}
+
+    Result<std::size_t> read(std::span<std::byte> out) override {
+        const std::size_t avail = data_.size() - pos_;
+        const std::size_t n = std::min(avail, out.size());
+        if (n > 0) {
+            std::memcpy(out.data(), data_.data() + pos_, n);
+            pos_ += n;
+        }
+        return n;
+    }
+
+private:
+    std::vector<std::byte> data_;
+    std::size_t pos_ = 0;
+};
+
+class BitWriter {
+public:
+    void write_bits(std::uint64_t value, std::uint32_t count) {
+        for (std::uint32_t i = count; i > 0; --i) {
+            const std::uint8_t bit = static_cast<std::uint8_t>((value >> (i - 1u)) & 1u);
+            cur_ = static_cast<std::uint8_t>((cur_ << 1u) | bit);
+            ++bits_;
+            if (bits_ == 8u) {
+                bytes_.push_back(std::byte{cur_});
+                cur_ = 0u;
+                bits_ = 0u;
+            }
+        }
+    }
+
+    std::pair<std::vector<std::byte>, std::uint8_t> finish() {
+        std::vector<std::byte> out = bytes_;
+        std::uint8_t valid_last = 8u;
+        if (bits_ > 0u) {
+            out.push_back(std::byte{static_cast<std::uint8_t>(cur_ << (8u - bits_))});
+            valid_last = bits_;
+        }
+        return {std::move(out), valid_last};
+    }
+
+private:
+    std::vector<std::byte> bytes_;
+    std::uint8_t cur_ = 0u;
+    std::uint8_t bits_ = 0u;
+};
+
+void write_zero_run(BitWriter& bw, std::size_t count) {
+    while (count > 0u) {
+        if (count >= 11u) {
+            const std::size_t chunk = std::min<std::size_t>(count, 138u);
+            bw.write_bits(0b11u, 2u); // level sym 19
+            bw.write_bits(static_cast<std::uint64_t>(chunk - 11u), 7u);
+            count -= chunk;
+        } else {
+            const std::size_t chunk = std::min<std::size_t>(count, 10u);
+            bw.write_bits(0b10u, 2u); // level sym 18
+            bw.write_bits(static_cast<std::uint64_t>(chunk - 3u), 3u);
+            count -= chunk;
+        }
+    }
+}
+
+std::vector<std::byte> wrap_rar5_compressed_block(
+    const std::vector<std::byte>& payload,
+    std::uint8_t valid_bits_in_last_byte,
+    bool has_tables = true,
+    bool is_last = true) {
+    const std::size_t sz = payload.size();
+    std::size_t size_bytes = 1u;
+    if (sz > 0xFFFFu) {
+        size_bytes = 3u;
+    } else if (sz > 0xFFu) {
+        size_bytes = 2u;
+    }
+    const std::uint8_t flags = static_cast<std::uint8_t>(
+        (has_tables ? 0x80u : 0u) |
+        (is_last ? 0x40u : 0u) |
+        static_cast<std::uint8_t>((size_bytes - 1u) << 3u) |
+        static_cast<std::uint8_t>((valid_bits_in_last_byte - 1u) & 7u));
+    std::uint8_t check = static_cast<std::uint8_t>(0x5Au ^ flags);
+    std::vector<std::byte> out;
+    out.reserve(2u + size_bytes + sz);
+    out.push_back(std::byte{flags});
+    out.push_back(std::byte{0}); // placeholder for check
+    for (std::size_t i = 0; i < size_bytes; ++i) {
+        const auto b = static_cast<std::uint8_t>((sz >> (i * 8u)) & 0xFFu);
+        check = static_cast<std::uint8_t>(check ^ b);
+        out.push_back(std::byte{b});
+    }
+    out[1] = std::byte{check};
+    out.insert(out.end(), payload.begin(), payload.end());
+    return out;
+}
+
+class CancellingSink final : public Sink {
+public:
+    explicit CancellingSink(std::atomic<bool>& flag) : flag_(flag) {}
+
+    VoidResult write(std::span<const std::byte> data) override {
+        bytes_seen_ += data.size();
+        flag_.store(true, std::memory_order_relaxed);
+        return {};
+    }
+
+    std::size_t bytes_seen() const noexcept { return bytes_seen_; }
+
+private:
+    std::atomic<bool>& flag_;
+    std::size_t bytes_seen_ = 0;
+};
+
+void write_raw_file(const std::filesystem::path& path, std::string_view contents) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    CHECK(static_cast<bool>(ofs));
+    ofs.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    CHECK(static_cast<bool>(ofs));
+}
+
+std::size_t count_temp_files(const std::filesystem::path& dir) {
+    std::size_t count = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
+        if (!entry.is_regular_file()) continue;
+        const std::string name = entry.path().filename().string();
+        if (name.starts_with(".unrarun_tmp_")) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void append_file_copy(
@@ -303,6 +468,389 @@ TEST_CASE("mutation_fuzzer_truncations_and_bitflips_under_ubsan") {
                 (void)arch->test_all();
             }
         }
+    }
+}
+
+TEST_CASE("same_volume_split_before_and_misplaced_encrypt_headers") {
+    // C2: Same-volume split_before continuation must be rejected with CorruptHeader
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        const std::array<std::byte, 4> payload = {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+        append_stored_file(buf, "first.bin", payload, UINT64_MAX, 0, std::nullopt, std::nullopt, 0x10);
+        append_stored_file(buf, "first.bin", payload, UINT64_MAX, 0, std::nullopt, std::nullopt, 0x08);
+        append_end_header(buf);
+
+        auto res = Archive::open(std::make_shared<MemoryStream>(std::move(buf)));
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptHeader);
+    }
+
+    // C3: Encrypt header placed after main header must be rejected with CorruptHeader
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_encrypt_header(buf);
+        append_end_header(buf);
+
+        OpenOptions opts;
+        opts.password = "pw";
+        auto res = Archive::open(std::make_shared<MemoryStream>(std::move(buf)), opts);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptHeader);
+    }
+
+    // C3: Duplicate encrypt headers in one volume must be rejected with CorruptHeader
+    {
+        auto buf = make_rar5_prefix();
+        append_encrypt_header(buf);
+        append_encrypt_header(buf);
+        append_end_header(buf);
+
+        OpenOptions opts;
+        opts.password = "pw";
+        auto res = Archive::open(std::make_shared<MemoryStream>(std::move(buf)), opts);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptHeader);
+    }
+
+    // C3: OpenOptions::cancel_flag pre-set to true returns Cancelled
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_end_header(buf);
+
+        std::atomic<bool> cancel{true};
+        OpenOptions opts;
+        opts.cancel_flag = &cancel;
+        auto res = Archive::open(std::make_shared<MemoryStream>(std::move(buf)), opts);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::Cancelled);
+    }
+}
+
+TEST_CASE("extract_all_atomic_cleanup_and_case_insensitive_dirs") {
+    // C5: Bad CRC32 leaves no partial file in empty dir and preserves existing file on overwrite
+    {
+        const std::string data_str = "hello atomic extraction";
+        std::vector<std::byte> payload(data_str.size());
+        std::memcpy(payload.data(), data_str.data(), data_str.size());
+        const std::uint32_t bad_crc = crc32_bytes(payload) ^ 0xDEADBEEFu;
+
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_stored_file(buf, "target.txt", payload, UINT64_MAX, 0, bad_crc);
+        append_end_header(buf);
+
+        // (a) Empty directory -> ChecksumMismatch and target does not exist
+        {
+            unrarun::test::ScopedTempDir tmp("unrarun_c5_empty");
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf));
+            CHECK(arch.has_value());
+            auto ex = arch->extract_all(tmp.path());
+            CHECK(!ex.has_value());
+            CHECK_EQ(ex.error().code, ErrorCode::ChecksumMismatch);
+            CHECK(!std::filesystem::exists(tmp.path() / "target.txt"));
+            CHECK_EQ(count_temp_files(tmp.path()), 0u);
+        }
+
+        // (b) Existing file with overwrite_existing = true -> ChecksumMismatch and original preserved
+        {
+            unrarun::test::ScopedTempDir tmp("unrarun_c5_overwrite");
+            const auto target = tmp.path() / "target.txt";
+            write_raw_file(target, "original");
+
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf));
+            CHECK(arch.has_value());
+            ExtractOptions opts;
+            opts.overwrite_existing = true;
+            auto ex = arch->extract_all(tmp.path(), opts);
+            CHECK(!ex.has_value());
+            CHECK_EQ(ex.error().code, ErrorCode::ChecksumMismatch);
+            CHECK(std::filesystem::exists(target));
+            const auto after = unrarun::test::read_file_bytes(target);
+            const std::string after_str(reinterpret_cast<const char*>(after.data()), after.size());
+            CHECK_EQ(after_str, std::string("original"));
+            CHECK_EQ(count_temp_files(tmp.path()), 0u);
+        }
+    }
+
+    // C6: Pre-existing differently cased directory succeeds on Windows/macOS and no-overwrite preserves file
+    {
+        const std::string data_str = "case test";
+        std::vector<std::byte> payload(data_str.size());
+        std::memcpy(payload.data(), data_str.data(), data_str.size());
+
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_stored_file(buf, "subdir/hello.txt", payload);
+        append_end_header(buf);
+
+        unrarun::test::ScopedTempDir tmp("unrarun_c6_case");
+        std::filesystem::create_directory(tmp.path() / "SubDir");
+
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf));
+        CHECK(arch.has_value());
+#ifdef _WIN32
+        auto ex = arch->extract_all(tmp.path());
+        CHECK(ex.has_value());
+        CHECK(std::filesystem::exists(tmp.path() / "SubDir" / "hello.txt"));
+        CHECK(unrarun::test::read_file_bytes(tmp.path() / "SubDir" / "hello.txt") == payload);
+
+        // Extracting again with overwrite_existing = false fails with IoError without clobbering
+        write_raw_file(tmp.path() / "SubDir" / "hello.txt", "keep-me");
+        ExtractOptions no_overwrite;
+        no_overwrite.overwrite_existing = false;
+        auto ex2 = arch->extract_all(tmp.path(), no_overwrite);
+        CHECK(!ex2.has_value());
+        CHECK_EQ(ex2.error().code, ErrorCode::IoError);
+        const auto kept = unrarun::test::read_file_bytes(tmp.path() / "SubDir" / "hello.txt");
+        const std::string kept_str(reinterpret_cast<const char*>(kept.data()), kept.size());
+        CHECK_EQ(kept_str, std::string("keep-me"));
+#else
+        auto ex = arch->extract_all(tmp.path());
+        CHECK(ex.has_value());
+        CHECK(std::filesystem::exists(tmp.path() / "subdir" / "hello.txt"));
+        write_raw_file(tmp.path() / "subdir" / "hello.txt", "keep-me");
+        ExtractOptions no_overwrite;
+        no_overwrite.overwrite_existing = false;
+        auto ex2 = arch->extract_all(tmp.path(), no_overwrite);
+        CHECK(!ex2.has_value());
+        CHECK_EQ(ex2.error().code, ErrorCode::IoError);
+        const auto kept = unrarun::test::read_file_bytes(tmp.path() / "subdir" / "hello.txt");
+        const std::string kept_str(reinterpret_cast<const char*>(kept.data()), kept.size());
+        CHECK_EQ(kept_str, std::string("keep-me"));
+#endif
+    }
+}
+
+TEST_CASE("moved_from_archive_and_extended_reserved_names") {
+    // Moved-from Archive must remain safely usable without crashing
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        const std::array<std::byte, 3> payload = {std::byte{'a'}, std::byte{'b'}, std::byte{'c'}};
+        append_stored_file(buf, "a.txt", payload);
+        append_end_header(buf);
+
+        auto opened = Archive::open(std::make_shared<MemoryStream>(std::move(buf)));
+        CHECK(opened.has_value());
+        Archive moved = std::move(*opened);
+
+        CHECK(opened->entries().empty());
+        CHECK_EQ(opened->volume_count(), 0u);
+        CHECK(!opened->is_solid());
+        CHECK(!opened->is_multi_volume());
+        CHECK(!opened->has_encrypted_headers());
+        CHECK(!opened->needs_password());
+        auto r = opened->read_entry(0);
+        CHECK(!r.has_value());
+        CHECK_EQ(r.error().code, ErrorCode::InvalidArgument);
+
+        CHECK_EQ(moved.entries().size(), 1u);
+        CHECK(moved.read_entry(0).has_value());
+    }
+
+    // Extended Windows reserved device names
+    const std::filesystem::path root = "safe_root";
+    CHECK(!resolve_safe_extract_path(root, "CONIN$").has_value());
+    CHECK(!resolve_safe_extract_path(root, "conin$.txt").has_value());
+    CHECK(!resolve_safe_extract_path(root, "CONOUT$").has_value());
+    CHECK(!resolve_safe_extract_path(root, "sub/conout$.log").has_value());
+    CHECK(!resolve_safe_extract_path(root, "COM0").has_value());
+    CHECK(!resolve_safe_extract_path(root, "LPT0").has_value());
+    CHECK(!resolve_safe_extract_path(root, "sub/lpt0.dat").has_value());
+    CHECK(!resolve_safe_extract_path(root, "COM\xC2\xB9").has_value());
+    CHECK(!resolve_safe_extract_path(root, "LPT\xC2\xB2.txt").has_value());
+    CHECK(!resolve_safe_extract_path(root, "COM\xC2\xB3").has_value());
+}
+
+TEST_CASE("zero_length_block_and_rar7_align_edge_cases") {
+    // 1. Zero-length RAR5 compressed block payload_size == 0 -> CorruptData
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        const std::uint8_t flags = 0xC0u; // tables | last | 1 size byte
+        const std::uint8_t check = static_cast<std::uint8_t>(0x5Au ^ flags ^ 0x00u);
+        const std::vector<std::byte> zero_block = {std::byte{flags}, std::byte{check}, std::byte{0x00}};
+        append_stored_file(buf, "zero.bin", zero_block, 16, 0x80);
+        append_end_header(buf);
+
+        auto arch = Archive::open(std::make_shared<MemoryStream>(std::move(buf)));
+        CHECK(arch.has_value());
+        auto t = arch->test_all();
+        CHECK(!t.has_value());
+        CHECK_EQ(t.error().code, ErrorCode::CorruptData);
+    }
+
+    // 2. RAR7 (effective_algo == 1) with align_mode == true and dslot == 76 (nb = 37, extra = 33 bits)
+    {
+        BitWriter bw;
+        // level_lens: [1]=2, [2]=2, [18]=2, [19]=2 -> codes: 1=00, 2=01, 18=10, 19=11
+        bw.write_bits(0u, 4u);  // [0]=0
+        bw.write_bits(2u, 4u);  // [1]=2
+        bw.write_bits(2u, 4u);  // [2]=2
+        bw.write_bits(15u, 4u); // zero run
+        bw.write_bits(13u, 4u); // 13+2 = 15 zeros ([3..17])
+        bw.write_bits(2u, 4u);  // [18]=2
+        bw.write_bits(2u, 4u);  // [19]=2
+
+        // main (306): [0]=1, [262]=1
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 261u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 43u);
+        // dist (80): [0]=1, [76]=1
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 75u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 3u);
+        // align (16): [0]=1, [1]=1 (align_mode = true)
+        bw.write_bits(0b00u, 2u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 14u);
+        // len (44): [0]=1, [1]=1
+        bw.write_bits(0b00u, 2u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 42u);
+
+        // Symbol stream: main=262 (code 1), dist=76 (code 1), 33 extra bits = 0, align=0 (code 0)
+        bw.write_bits(1u, 1u);
+        bw.write_bits(1u, 1u);
+        bw.write_bits(0u, 33u);
+        bw.write_bits(0u, 1u);
+
+        auto [raw, valid_bits] = bw.finish();
+        auto block = wrap_rar5_compressed_block(raw, valid_bits);
+        MemoryPackedInput inp(std::move(block));
+        Rar5Decoder dec;
+        DecodeLimits limits;
+        ExtractOptions opts;
+        auto res = dec.decode_file(
+            inp,
+            64u,
+            false,
+            std::uint64_t{128} << 10,
+            1u,
+            false,
+            limits,
+            opts,
+            [](std::span<const std::byte>) -> VoidResult { return {}; });
+        CHECK(!res.has_value());
+        CHECK(res.error().code == ErrorCode::CorruptData || res.error().code == ErrorCode::LimitExceeded);
+    }
+
+    // 3. Incomplete 4-bit align table: unassigned align code returns CorruptData cleanly
+    {
+        BitWriter bw;
+        // level_lens: [1]=2, [4]=2, [18]=2, [19]=2 -> codes: 1=00, 4=01, 18=10, 19=11
+        bw.write_bits(0u, 4u);  // [0]=0
+        bw.write_bits(2u, 4u);  // [1]=2
+        bw.write_bits(0u, 4u);  // [2]=0
+        bw.write_bits(0u, 4u);  // [3]=0
+        bw.write_bits(2u, 4u);  // [4]=2
+        bw.write_bits(15u, 4u); // zero run
+        bw.write_bits(11u, 4u); // 11+2 = 13 zeros ([5..17])
+        bw.write_bits(2u, 4u);  // [18]=2
+        bw.write_bits(2u, 4u);  // [19]=2
+
+        // main (306): [0]=1, [262]=1
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 261u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 43u);
+        // dist (80): [0]=1, [10]=1 (nb = 4 >= 4 -> enters align table)
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 9u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 69u);
+        // align (16): [0]=4, rest 0 (incomplete 4-bit table; align_mode = true)
+        bw.write_bits(0b01u, 2u);
+        write_zero_run(bw, 15u);
+        // len (44): [0]=1, [1]=1
+        bw.write_bits(0b00u, 2u);
+        bw.write_bits(0b00u, 2u);
+        write_zero_run(bw, 42u);
+
+        // Symbol stream: main=262 (code 1), dist=10 (code 1), align=1111 (invalid symbol)
+        bw.write_bits(1u, 1u);
+        bw.write_bits(1u, 1u);
+        bw.write_bits(0b1111u, 4u);
+
+        auto [raw, valid_bits] = bw.finish();
+        auto block = wrap_rar5_compressed_block(raw, valid_bits);
+        MemoryPackedInput inp(std::move(block));
+        Rar5Decoder dec;
+        DecodeLimits limits;
+        ExtractOptions opts;
+        auto res = dec.decode_file(
+            inp,
+            64u,
+            false,
+            std::uint64_t{128} << 10,
+            1u,
+            false,
+            limits,
+            opts,
+            [](std::span<const std::byte>) -> VoidResult { return {}; });
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptData);
+    }
+}
+
+TEST_CASE("mid_stream_cancellation_and_preserve_mtime") {
+    // 1. Mid-stream cancellation triggered inside Sink::write returns Cancelled (not CorruptData)
+    {
+        // Use > kBufSize (256 KiB) so copy_stored performs multiple read/write iterations.
+        std::vector<std::byte> payload(std::size_t{512} << 10, std::byte{0x7E});
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_stored_file(buf, "stream.bin", payload);
+        append_end_header(buf);
+
+        auto arch = Archive::open(std::make_shared<MemoryStream>(std::move(buf)));
+        CHECK(arch.has_value());
+
+        std::atomic<bool> cancel{false};
+        CancellingSink sink(cancel);
+        ExtractOptions opts;
+        opts.cancel_flag = &cancel;
+        auto ex = arch->extract_entry(0, sink, opts);
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::Cancelled);
+        CHECK(sink.bytes_seen() > 0u);
+    }
+
+    // 2. preserve_mtime sets extracted file last_write_time within 2 seconds
+    {
+        constexpr std::uint32_t kTargetUnix = 1718452800u; // 2024-06-15T12:00:00Z
+        const std::string data_str = "mtime check";
+        std::vector<std::byte> payload(data_str.size());
+        std::memcpy(payload.data(), data_str.data(), data_str.size());
+
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_stored_file(buf, "dated.txt", payload, UINT64_MAX, 0, std::nullopt, kTargetUnix);
+        append_end_header(buf);
+
+        unrarun::test::ScopedTempDir tmp("unrarun_mtime");
+        auto arch = Archive::open(std::make_shared<MemoryStream>(std::move(buf)));
+        CHECK(arch.has_value());
+        ExtractOptions opts;
+        opts.preserve_mtime = true;
+        auto ex = arch->extract_all(tmp.path(), opts);
+        CHECK(ex.has_value());
+
+        const auto file_path = tmp.path() / "dated.txt";
+        CHECK(std::filesystem::exists(file_path));
+        const auto got_file = std::filesystem::last_write_time(file_path);
+        const auto now_file = std::filesystem::file_time_type::clock::now();
+        const auto now_sys = std::chrono::system_clock::now();
+        const auto got_sys =
+            now_sys + std::chrono::duration_cast<std::chrono::system_clock::duration>(got_file - now_file);
+        const auto got_unix = std::chrono::duration_cast<std::chrono::seconds>(got_sys.time_since_epoch()).count();
+        const auto diff = std::llabs(static_cast<long long>(got_unix) - static_cast<long long>(kTargetUnix));
+        CHECK(diff <= 2);
     }
 }
 

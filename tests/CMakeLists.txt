@@ -24,6 +24,13 @@ function(unrarun_add_test target_name source_file)
             -Wsign-conversion
             -Wshadow
         )
+        target_compile_definitions(${target_name} PRIVATE
+            $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
+        )
+        if(UNRARUN_ENABLE_UBSAN_TRAP)
+            target_compile_options(${target_name} PRIVATE -fsanitize=undefined -fsanitize-trap=undefined)
+            target_link_options(${target_name} PRIVATE -fsanitize=undefined -fsanitize-trap=undefined)
+        endif()
     endif()
     add_test(NAME ${target_name} COMMAND ${target_name})
 endfunction()

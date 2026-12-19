@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace unrarun {
@@ -28,6 +29,10 @@ class MemoryStream final : public SeekableStream {
 public:
     explicit MemoryStream(std::vector<std::byte> data);
     explicit MemoryStream(std::span<const std::byte> borrowed);
+    MemoryStream(const MemoryStream& other);
+    MemoryStream& operator=(const MemoryStream& other);
+    MemoryStream(MemoryStream&& other) noexcept;
+    MemoryStream& operator=(MemoryStream&& other) noexcept;
 
     [[nodiscard]] Result<std::size_t> read(std::span<std::byte> out) override;
     [[nodiscard]] VoidResult seek(std::uint64_t offset) override;
@@ -38,6 +43,7 @@ private:
     std::vector<std::byte> owned_;
     std::span<const std::byte> view_;
     std::uint64_t pos_ = 0;
+    bool owned_mode_ = false;
 };
 
 class FileStream final : public SeekableStream {

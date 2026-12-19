@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "crypto/aes256.hpp"
+#include "crypto/secure_zero.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -132,8 +133,8 @@ Aes256Decryptor::Aes256Decryptor(std::span<const std::uint8_t, kKeyBytes> key) n
 
     std::size_t bytes_gen = 32;
     std::size_t rcon_idx = 1;
+    std::array<std::uint8_t, 4> temp{};
     while (bytes_gen < 240) {
-        std::array<std::uint8_t, 4> temp{};
         std::memcpy(temp.data(), expanded.data() + bytes_gen - 4, 4);
 
         if ((bytes_gen % 32) == 0) {
@@ -159,6 +160,26 @@ Aes256Decryptor::Aes256Decryptor(std::span<const std::uint8_t, kKeyBytes> key) n
     for (std::size_t r = 0; r < 15; ++r) {
         std::memcpy(round_keys_[r].data(), expanded.data() + r * 16, 16);
     }
+
+    secure_zero(temp.data(), temp.size());
+    secure_zero(expanded.data(), expanded.size());
+}
+
+Aes256Decryptor::~Aes256Decryptor() noexcept {
+    secure_zero(round_keys_.data(), sizeof(round_keys_));
+}
+
+Aes256Decryptor::Aes256Decryptor(Aes256Decryptor&& other) noexcept
+    : round_keys_(other.round_keys_) {
+    secure_zero(other.round_keys_.data(), sizeof(other.round_keys_));
+}
+
+Aes256Decryptor& Aes256Decryptor::operator=(Aes256Decryptor&& other) noexcept {
+    if (this != &other) {
+        round_keys_ = other.round_keys_;
+        secure_zero(other.round_keys_.data(), sizeof(other.round_keys_));
+    }
+    return *this;
 }
 
 void Aes256Decryptor::decrypt_block(
@@ -179,6 +200,7 @@ void Aes256Decryptor::decrypt_block(
     add_round_key(state, round_keys_[0]);
 
     std::memcpy(out.data(), state.data(), 16);
+    secure_zero(state.data(), state.size());
 }
 
 void Aes256Decryptor::decrypt_cbc_inplace(
@@ -191,7 +213,7 @@ void Aes256Decryptor::decrypt_cbc_inplace(
     std::array<std::uint8_t, kBlockBytes> ct{};
     std::array<std::uint8_t, kBlockBytes> dec{};
 
-    for (std::size_t off = 0; off < data.size(); off += kBlockBytes) {
+    for (std::size_t off = 0; off + kBlockBytes <= data.size(); off += kBlockBytes) {
         std::memcpy(ct.data(), data.data() + off, kBlockBytes);
         decrypt_block(ct, dec);
         for (std::size_t i = 0; i < kBlockBytes; ++i) {
@@ -201,6 +223,9 @@ void Aes256Decryptor::decrypt_cbc_inplace(
     }
 
     std::memcpy(iv.data(), prev.data(), kBlockBytes);
+    secure_zero(prev.data(), prev.size());
+    secure_zero(ct.data(), ct.size());
+    secure_zero(dec.data(), dec.size());
 }
 
 } // namespace unrarun::detail

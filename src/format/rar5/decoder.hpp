@@ -14,6 +14,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -97,7 +98,9 @@ private:
         bool solid,
         const DecodeLimits& limits);
 
-    [[nodiscard]] Result<std::optional<BlockHeader>> read_block(PackedInput& input);
+    [[nodiscard]] Result<std::optional<BlockHeader>> read_block(
+        PackedInput& input,
+        const ExtractOptions& extract_opts);
     [[nodiscard]] Result<Tables> read_tables(BitReader& br, std::size_t end_bit, std::uint8_t effective_algo);
     [[nodiscard]] VoidResult read_filter(BitReader& br, const DecodeLimits& limits);
     [[nodiscard]] VoidResult run_loop(
@@ -107,7 +110,7 @@ private:
         std::size_t stop_wp,
         std::uint64_t dict_size,
         const DecodeLimits& limits);
-    void copy_match_internal(std::size_t dist, std::size_t len) noexcept;
+    void copy_match_internal(std::uint64_t dist, std::size_t len) noexcept;
     void wrap_window() noexcept;
     [[nodiscard]] VoidResult flush_upto(std::uint64_t upto, const OutputCallback& on_output);
     [[nodiscard]] VoidResult emit_raw(std::uint64_t from, std::uint64_t to, const OutputCallback& on_output) const;

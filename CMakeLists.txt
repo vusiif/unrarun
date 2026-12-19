@@ -6,8 +6,8 @@ project(unrarun
     LANGUAGES CXX
 )
 
-option(UNRARUN_BUILD_TESTS "Build unrarun unit and integration tests" ON)
-option(UNRARUN_BUILD_CLI "Build unrarun verification CLI" ON)
+option(UNRARUN_BUILD_TESTS "Build unrarun unit and integration tests" ${PROJECT_IS_TOP_LEVEL})
+option(UNRARUN_BUILD_CLI "Build unrarun verification CLI" ${PROJECT_IS_TOP_LEVEL})
 option(UNRARUN_ENABLE_UBSAN_TRAP "Enable runtime-free trapping UBSan (Clang/GCC)" OFF)
 
 set(UNRARUN_HEADERS
@@ -74,14 +74,15 @@ else()
         $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
     )
     if(UNRARUN_ENABLE_UBSAN_TRAP)
-        target_compile_options(unrarun PUBLIC -fsanitize=undefined -fsanitize-trap=undefined)
-        target_link_options(unrarun PUBLIC -fsanitize=undefined -fsanitize-trap=undefined)
+        target_compile_options(unrarun PRIVATE -fsanitize=undefined -fsanitize-trap=undefined)
+        target_link_options(unrarun PRIVATE -fsanitize=undefined -fsanitize-trap=undefined)
     endif()
 endif()
 
 if(UNRARUN_BUILD_CLI)
     add_executable(unrarun-cli src/cli/main.cpp)
     target_link_libraries(unrarun-cli PRIVATE unrarun::unrarun)
+    target_include_directories(unrarun-cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     if(WIN32)
         target_link_libraries(unrarun-cli PRIVATE shell32)
     endif()
@@ -101,6 +102,13 @@ if(UNRARUN_BUILD_CLI)
             -Wsign-conversion
             -Wshadow
         )
+        target_compile_definitions(unrarun-cli PRIVATE
+            $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
+        )
+        if(UNRARUN_ENABLE_UBSAN_TRAP)
+            target_compile_options(unrarun-cli PRIVATE -fsanitize=undefined -fsanitize-trap=undefined)
+            target_link_options(unrarun-cli PRIVATE -fsanitize=undefined -fsanitize-trap=undefined)
+        endif()
     endif()
 endif()
 

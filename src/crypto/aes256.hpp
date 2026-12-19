@@ -15,6 +15,11 @@ public:
     static constexpr std::size_t kBlockBytes = 16;
 
     explicit Aes256Decryptor(std::span<const std::uint8_t, kKeyBytes> key) noexcept;
+    ~Aes256Decryptor() noexcept;
+    Aes256Decryptor(const Aes256Decryptor&) noexcept = default;
+    Aes256Decryptor& operator=(const Aes256Decryptor&) noexcept = default;
+    Aes256Decryptor(Aes256Decryptor&& other) noexcept;
+    Aes256Decryptor& operator=(Aes256Decryptor&& other) noexcept;
 
     void decrypt_block(
         std::span<const std::uint8_t, kBlockBytes> in,

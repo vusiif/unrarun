@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "crypto/sha256.hpp"
 #include "core/endian.hpp"
+#include "crypto/secure_zero.hpp"
 
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include <cstring>
-#include <vector>
+#include <limits>
 
 namespace unrarun::detail {
 
@@ -27,19 +29,7 @@ inline constexpr std::array<std::uint32_t, 64> kSha256K = {
     0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u,
 };
 
-} // namespace
-
-Sha256::Sha256() noexcept {
-    reset();
-}
-
-void Sha256::reset() noexcept {
-    state_ = kSha256Init;
-    total_bytes_ = 0;
-    buf_len_ = 0;
-}
-
-void Sha256::compress(const std::uint8_t block[64]) noexcept {
+void sha256_compress_state(std::array<std::uint32_t, 8>& state, const std::uint8_t block[64]) noexcept {
     std::array<std::uint32_t, 64> w{};
     for (std::size_t i = 0; i < 16; ++i) {
         w[i] = read_be32_u8(block + i * 4);
@@ -50,14 +40,14 @@ void Sha256::compress(const std::uint8_t block[64]) noexcept {
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
     }
 
-    std::uint32_t a = state_[0];
-    std::uint32_t b = state_[1];
-    std::uint32_t c = state_[2];
-    std::uint32_t d = state_[3];
-    std::uint32_t e = state_[4];
-    std::uint32_t f = state_[5];
-    std::uint32_t g = state_[6];
-    std::uint32_t h = state_[7];
+    std::uint32_t a = state[0];
+    std::uint32_t b = state[1];
+    std::uint32_t c = state[2];
+    std::uint32_t d = state[3];
+    std::uint32_t e = state[4];
+    std::uint32_t f = state[5];
+    std::uint32_t g = state[6];
+    std::uint32_t h = state[7];
 
     for (std::size_t i = 0; i < 64; ++i) {
         const std::uint32_t s1 = std::rotr(e, 6) ^ std::rotr(e, 11) ^ std::rotr(e, 25);
@@ -77,18 +67,62 @@ void Sha256::compress(const std::uint8_t block[64]) noexcept {
         a = temp1 + temp2;
     }
 
-    state_[0] += a;
-    state_[1] += b;
-    state_[2] += c;
-    state_[3] += d;
-    state_[4] += e;
-    state_[5] += f;
-    state_[6] += g;
-    state_[7] += h;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+} // namespace
+
+Sha256::Sha256() noexcept {
+    reset();
+}
+
+Sha256::~Sha256() noexcept {
+    secure_zero(state_.data(), sizeof(state_));
+    secure_zero(buf_.data(), buf_.size());
+    secure_zero(&buf_len_, sizeof(buf_len_));
+    secure_zero(&total_bytes_, sizeof(total_bytes_));
+}
+
+void Sha256::reset() noexcept {
+    state_ = kSha256Init;
+    total_bytes_ = 0;
+    buf_len_ = 0;
+}
+
+void Sha256::compress(const std::uint8_t block[64]) noexcept {
+    sha256_compress_state(state_, block);
+}
+
+std::array<std::uint8_t, 32> Sha256::finalize_after_64_with_32(
+    std::span<const std::uint8_t, 32> msg) const noexcept {
+    assert(total_bytes_ == 64 && buf_len_ == 0);
+    std::array<std::uint8_t, 64> block{};
+    std::memcpy(block.data(), msg.data(), 32);
+    block[32] = 0x80u;
+    write_be64_u8(block.data() + 56, 96u * 8u);
+
+    auto st = state_;
+    sha256_compress_state(st, block.data());
+
+    std::array<std::uint8_t, 32> out{};
+    for (std::size_t i = 0; i < 8; ++i) {
+        write_be32_u8(out.data() + i * 4, st[i]);
+    }
+    return out;
 }
 
 void Sha256::update(std::span<const std::uint8_t> data) noexcept {
-    total_bytes_ += data.size();
+    if (data.empty()) {
+        return;
+    }
+    total_bytes_ += static_cast<std::uint64_t>(data.size());
     std::size_t off = 0;
 
     if (buf_len_ > 0) {
@@ -145,8 +179,9 @@ std::array<std::uint8_t, 32> Sha256::digest(std::span<const std::uint8_t> data) 
 HmacSha256::HmacSha256(std::span<const std::uint8_t> key) noexcept {
     std::array<std::uint8_t, 64> key_block{};
     if (key.size() > 64) {
-        const auto hashed = Sha256::digest(key);
+        auto hashed = Sha256::digest(key);
         std::copy(hashed.begin(), hashed.end(), key_block.begin());
+        secure_zero(hashed.data(), hashed.size());
     } else {
         std::copy(key.begin(), key.end(), key_block.begin());
     }
@@ -159,16 +194,42 @@ HmacSha256::HmacSha256(std::span<const std::uint8_t> key) noexcept {
     }
     inner_base_.update(ipad);
     outer_base_.update(opad);
+    secure_zero(key_block.data(), key_block.size());
+    secure_zero(ipad.data(), ipad.size());
+    secure_zero(opad.data(), opad.size());
 }
 
 std::array<std::uint8_t, 32> HmacSha256::mac(std::span<const std::uint8_t> data) const noexcept {
     Sha256 inner = inner_base_;
     inner.update(data);
-    const auto inner_digest = inner.finalize();
+    auto inner_digest = inner.finalize();
 
     Sha256 outer = outer_base_;
     outer.update(inner_digest);
+    secure_zero(inner_digest.data(), inner_digest.size());
     return outer.finalize();
+}
+
+std::array<std::uint8_t, 32> HmacSha256::mac_two(
+    std::span<const std::uint8_t> part1,
+    std::span<const std::uint8_t> part2) const noexcept {
+    Sha256 inner = inner_base_;
+    inner.update(part1);
+    inner.update(part2);
+    auto inner_digest = inner.finalize();
+
+    Sha256 outer = outer_base_;
+    outer.update(inner_digest);
+    secure_zero(inner_digest.data(), inner_digest.size());
+    return outer.finalize();
+}
+
+std::array<std::uint8_t, 32> HmacSha256::mac32(
+    std::span<const std::uint8_t, 32> msg) const noexcept {
+    auto inner_digest = inner_base_.finalize_after_64_with_32(msg);
+    const auto out = outer_base_.finalize_after_64_with_32(inner_digest);
+    secure_zero(inner_digest.data(), inner_digest.size());
+    return out;
 }
 
 std::array<std::uint8_t, 32> hmac_sha256(
@@ -186,17 +247,18 @@ void pbkdf2_hmac_sha256(
         return;
     }
     const HmacSha256 prf(password);
-    std::vector<std::uint8_t> salt_block(salt.size() + 4);
-    std::copy(salt.begin(), salt.end(), salt_block.begin());
 
+    std::array<std::uint8_t, 4> index_be{};
+    std::array<std::uint8_t, 32> u{};
+    std::array<std::uint8_t, 32> acc{};
     std::size_t produced = 0;
     std::uint32_t block_index = 1;
     while (produced < out.size()) {
-        write_be32_u8(salt_block.data() + salt.size(), block_index++);
-        auto u = prf.mac(salt_block);
-        auto acc = u;
+        write_be32_u8(index_be.data(), block_index);
+        u = prf.mac_two(salt, index_be);
+        acc = u;
         for (std::uint32_t iter = 1; iter < iterations; ++iter) {
-            u = prf.mac(u);
+            u = prf.mac32(u);
             for (std::size_t j = 0; j < 32; ++j) {
                 acc[j] ^= u[j];
             }
@@ -204,7 +266,13 @@ void pbkdf2_hmac_sha256(
         const std::size_t take = std::min<std::size_t>(32, out.size() - produced);
         std::memcpy(out.data() + produced, acc.data(), take);
         produced += take;
+        if (produced >= out.size() || block_index == std::numeric_limits<std::uint32_t>::max()) {
+            break;
+        }
+        ++block_index;
     }
+    secure_zero(u.data(), u.size());
+    secure_zero(acc.data(), acc.size());
 }
 
 } // namespace unrarun::detail

@@ -20,6 +20,10 @@ class FormatReader;
 }
 
 /// Unified RAR archive reader facade (v1 supports RAR5/RAR7; designed for pluggable v2 formats).
+///
+/// Thread safety: A single `Archive` instance is not thread-safe for concurrent extraction calls;
+/// `entries()` returns a span valid for the lifetime of the `Archive` (until moved-from or destroyed).
+/// Moved-from `Archive` instances remain safely destructible and return empty/false/InvalidArgument.
 class Archive {
 public:
     [[nodiscard]] static Result<Archive> open(

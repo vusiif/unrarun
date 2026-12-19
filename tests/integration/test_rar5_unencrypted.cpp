@@ -67,6 +67,7 @@ void verify_archive_matches_dir(
         ++checked_files;
     }
     CHECK(checked_files > 0);
+    CHECK_EQ(extracted.size(), checked_files);
 }
 
 } // namespace
@@ -138,26 +139,39 @@ TEST_CASE("rar5_extract_all_with_unicode_filenames") {
     const auto dir = unrarun::test::rarchive_data_dir() / "volumes";
     if (!std::filesystem::exists(dir / "vol-solid.rar")) return;
 
-    const auto tmp_out = std::filesystem::temp_directory_path() / "unrarun_test_extract_unicode";
-    std::error_code ec;
-    std::filesystem::remove_all(tmp_out, ec);
+    unrarun::test::ScopedTempDir tmp_out("unrarun_test_extract_unicode");
 
     auto arch = Archive::open(dir / "vol-solid.rar");
     CHECK(arch.has_value());
     ExtractOptions ex_opts;
     ex_opts.overwrite_existing = true;
-    auto ex = arch->extract_all(tmp_out, ex_opts);
+    auto ex = arch->extract_all(tmp_out.path(), ex_opts);
     if (!ex) {
         unrarun::test::fail("extract_all failed", __FILE__, __LINE__, ex.error().message);
     }
 
-    // Verify Unicode file extracted to disk matches ground truth byte-for-byte.
-    const auto extracted_file = tmp_out / u8_path("gürültü.bin");
-    const auto expected_file = dir / "src" / u8_path("gürültü.bin");
-    CHECK(std::filesystem::exists(extracted_file));
-    CHECK(unrarun::test::read_file_bytes(extracted_file) == unrarun::test::read_file_bytes(expected_file));
+    // Verify every regular file extracted to disk matches ground truth byte-for-byte.
+    std::size_t verified = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(dir / "src")) {
+        if (!entry.is_regular_file()) continue;
+        const auto rel = std::filesystem::relative(entry.path(), dir / "src");
+        const auto extracted_file = tmp_out.path() / rel;
+        CHECK(std::filesystem::exists(extracted_file));
+        CHECK(unrarun::test::read_file_bytes(extracted_file) == unrarun::test::read_file_bytes(entry.path()));
+        ++verified;
+    }
+    std::size_t actual_files = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp_out.path())) {
+        if (entry.is_regular_file()) ++actual_files;
+    }
+    CHECK_EQ(verified, 3u);
+    CHECK_EQ(actual_files, verified);
 
-    std::filesystem::remove_all(tmp_out, ec);
+    // Explicit Unicode filename check.
+    const auto unicode_file = tmp_out.path() / u8_path("gürültü.bin");
+    const auto expected_file = dir / "src" / u8_path("gürültü.bin");
+    CHECK(std::filesystem::exists(unicode_file));
+    CHECK(unrarun::test::read_file_bytes(unicode_file) == unrarun::test::read_file_bytes(expected_file));
 }
 
 UNRARUN_TEST_MAIN()

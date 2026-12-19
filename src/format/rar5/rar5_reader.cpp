@@ -2,11 +2,16 @@
 #include "format/rar5/rar5_reader.hpp"
 
 #include "crypto/blake2sp.hpp"
+#include "crypto/secure_zero.hpp"
 #include "format/rar5/headers.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstring>
+#include <limits>
+#include <string_view>
+#include <unordered_map>
 
 namespace unrarun::detail {
 
@@ -29,6 +34,14 @@ public:
         std::array<std::uint8_t, 32> key,
         std::array<std::uint8_t, 16> iv)
         : reader_(reader), crypto_(&crypto), key_(key), iv_(iv), buf_(std::size_t{64} << 10) {}
+
+    ~Aes256PackedInput() override {
+        secure_zero(key_.data(), key_.size());
+        secure_zero(iv_.data(), iv_.size());
+        if (!buf_.empty()) {
+            secure_zero(buf_.data(), buf_.size());
+        }
+    }
 
     Result<std::size_t> read(std::span<std::byte> out) override {
         if (out.empty()) {
@@ -105,7 +118,7 @@ struct ChecksumAccumulator {
         if (track_blake2 && e.blake2sp.has_value()) {
             const auto raw = blake2.finalize();
             const auto final_digest = tweaked ? rar5_tweak_blake2sp(*crypto, *keys, raw) : raw;
-            if (final_digest != *e.blake2sp) {
+            if (!constant_time_equal(final_digest, *e.blake2sp)) {
                 return false;
             }
         }
@@ -133,31 +146,6 @@ std::string normalize_slashes(std::string_view s) {
     return out;
 }
 
-class TotalBudgetSink final : public Sink {
-public:
-    TotalBudgetSink(Sink* inner, std::uint64_t& total_written, std::uint64_t limit) noexcept
-        : inner_(inner), total_written_(&total_written), limit_(limit) {}
-
-    VoidResult write(std::span<const std::byte> data) override {
-        if (limit_ > 0) {
-            if (data.size() > limit_ || *total_written_ > limit_ - data.size()) {
-                return std::unexpected(make_error(
-                    ErrorCode::LimitExceeded, "total extracted bytes exceed DecodeLimits::max_total_unpacked_bytes"));
-            }
-        }
-        *total_written_ += data.size();
-        if (inner_ != nullptr) {
-            return inner_->write(data);
-        }
-        return {};
-    }
-
-private:
-    Sink* inner_ = nullptr;
-    std::uint64_t* total_written_ = nullptr;
-    std::uint64_t limit_ = 0;
-};
-
 } // namespace
 
 Rar5Reader::Rar5Reader(VolumeSet volumes, const OpenOptions& options, const CryptoBackend& crypto)
@@ -184,8 +172,21 @@ Result<std::unique_ptr<Rar5Reader>> Rar5Reader::open_file(
     std::uint64_t signature_offset,
     const OpenOptions& options,
     const CryptoBackend& crypto) {
+    return open_file(path, nullptr, signature_offset, options, crypto);
+}
+
+Result<std::unique_ptr<Rar5Reader>> Rar5Reader::open_file(
+    const std::filesystem::path& path,
+    std::unique_ptr<FileStream> initial_stream,
+    std::uint64_t signature_offset,
+    const OpenOptions& options,
+    const CryptoBackend& crypto) {
+    if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+        return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+    }
     std::vector<std::filesystem::path> initial_paths = {path};
-    auto reader = std::unique_ptr<Rar5Reader>(new Rar5Reader(VolumeSet(initial_paths), options, crypto));
+    auto reader = std::unique_ptr<Rar5Reader>(
+        new Rar5Reader(VolumeSet(std::move(initial_paths), std::move(initial_stream)), options, crypto));
     auto more_res = reader->scan_volume(0u, signature_offset);
     if (!more_res) {
         return std::unexpected(more_res.error());
@@ -193,13 +194,37 @@ Result<std::unique_ptr<Rar5Reader>> Rar5Reader::open_file(
 
     if (reader->is_multi_volume_ && options.open_volumes) {
         if (auto naming_opt = VolumeNaming::parse(path)) {
-            const auto& [naming, opened_idx] = *naming_opt;
+            auto naming = naming_opt->first;
+            const std::size_t opened_idx = naming_opt->second;
             bool more = *more_res;
 
             // If user opened a middle volume (e.g., .part2.rar or .r00), restart cleanly from volume 0.
             if (opened_idx != 0u) {
-                const auto first_path = naming.path_for(0u);
-                if (!std::filesystem::exists(first_path)) {
+                auto first_path = naming.path_for(0u);
+                if (first_path.empty()) {
+                    return std::unexpected(make_error(ErrorCode::MissingVolume, "first volume path exceeds naming scheme range"));
+                }
+                std::error_code ec;
+                bool first_exists = std::filesystem::exists(first_path, ec);
+                if (ec) {
+                    return std::unexpected(make_error(ErrorCode::IoError, "failed to stat first volume: " + ec.message()));
+                }
+                if (!first_exists && naming.style == VolumeNaming::Style::NewParts && naming.digit_width > 1u) {
+                    VolumeNaming fallback = naming;
+                    fallback.digit_width = 1u;
+                    const auto fallback_path = fallback.path_for(0u);
+                    std::error_code ec2;
+                    const bool fallback_exists = std::filesystem::exists(fallback_path, ec2);
+                    if (ec2) {
+                        return std::unexpected(make_error(ErrorCode::IoError, "failed to stat first volume: " + ec2.message()));
+                    }
+                    if (fallback_exists) {
+                        naming = std::move(fallback);
+                        first_path = fallback_path;
+                        first_exists = true;
+                    }
+                }
+                if (!first_exists) {
                     return std::unexpected(make_error(ErrorCode::MissingVolume, "first volume of archive set is missing"));
                 }
                 auto first_stream = FileStream::open(first_path);
@@ -211,8 +236,10 @@ Result<std::unique_ptr<Rar5Reader>> Rar5Reader::open_file(
                     return std::unexpected(make_error(ErrorCode::CorruptHeader, "first volume is not a valid RAR5 archive"));
                 }
 
-                reader = std::unique_ptr<Rar5Reader>(
-                    new Rar5Reader(VolumeSet(std::vector<std::filesystem::path>{first_path}), options, crypto));
+                reader = std::unique_ptr<Rar5Reader>(new Rar5Reader(
+                    VolumeSet(std::vector<std::filesystem::path>{first_path}, std::move(*first_stream)),
+                    options,
+                    crypto));
                 auto r0 = reader->scan_volume(0u, sig->offset);
                 if (!r0) {
                     return std::unexpected(r0.error());
@@ -222,24 +249,40 @@ Result<std::unique_ptr<Rar5Reader>> Rar5Reader::open_file(
 
             std::size_t next_vol = 1u;
             while (more) {
+                if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+                    return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                }
                 if (options.limits.max_volumes > 0 && reader->volumes_.volume_count() >= options.limits.max_volumes) {
                     return std::unexpected(make_error(ErrorCode::LimitExceeded, "multi-volume count exceeds DecodeLimits"));
                 }
                 const auto next_path = naming.path_for(next_vol);
-                if (!std::filesystem::exists(next_path)) {
+                if (next_path.empty()) {
+                    // Naming scheme exhausted (e.g., past .z99).
+                    break;
+                }
+                std::error_code ec;
+                const bool next_exists = std::filesystem::exists(next_path, ec);
+                if (ec) {
+                    return std::unexpected(make_error(ErrorCode::IoError, "failed to stat continuation volume: " + ec.message()));
+                }
+                if (!next_exists) {
                     // Leave split_after=true on incomplete entry so extraction reports MissingVolume cleanly.
                     break;
                 }
-                auto s = FileStream::open(next_path);
-                if (!s) {
-                    break;
-                }
-                auto sig = scan_rar_signature(**s, false, 0);
-                if (!sig || sig->format != DetectedFormat::Rar5) {
-                    return std::unexpected(make_error(ErrorCode::CorruptHeader, "continuation volume is not a valid RAR5 file"));
+                std::uint64_t next_sig_offset = 0;
+                {
+                    auto s = FileStream::open(next_path);
+                    if (!s) {
+                        break;
+                    }
+                    auto sig = scan_rar_signature(**s, false, 0);
+                    if (!sig || sig->format != DetectedFormat::Rar5) {
+                        return std::unexpected(make_error(ErrorCode::CorruptHeader, "continuation volume is not a valid RAR5 file"));
+                    }
+                    next_sig_offset = sig->offset;
                 }
                 const std::uint32_t vol_idx = reader->volumes_.add_volume_path(next_path);
-                auto rm = reader->scan_volume(vol_idx, sig->offset);
+                auto rm = reader->scan_volume(vol_idx, next_sig_offset);
                 if (!rm) {
                     return std::unexpected(rm.error());
                 }
@@ -285,8 +328,13 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
     }
 
     std::optional<Rar5DerivedKeys> active_header_key;
+    std::size_t block_index = 0;
+    bool saw_encrypt_header = false;
 
     while (true) {
+        if (options_.cancel_flag != nullptr && options_.cancel_flag->load(std::memory_order_relaxed)) {
+            return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+        }
         auto blk_res = read_rar5_block(
             *stream,
             active_header_key ? &*active_header_key : nullptr,
@@ -309,6 +357,12 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                 break;
             }
             case kRar5HeaderEncrypt: {
+                if (saw_encrypt_header || block_index != 0u) {
+                    return std::unexpected(make_error(
+                        ErrorCode::CorruptHeader,
+                        "RAR5 encryption header must appear at most once as the first block"));
+                }
+                saw_encrypt_header = true;
                 auto ep = parse_rar5_archive_encrypt_header(blk);
                 if (!ep) return std::unexpected(ep.error());
                 has_encrypted_headers_ = true;
@@ -319,8 +373,23 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                 break;
             }
             case kRar5HeaderFile: {
+                if (blk.data_size > file_size || blk.data_offset > file_size - blk.data_size) {
+                    return std::unexpected(make_error(ErrorCode::CorruptHeader, "RAR5 block data area extends past EOF"));
+                }
                 auto parsed = parse_rar5_file_header(blk);
                 if (!parsed) return std::unexpected(parsed.error());
+
+                if (options_.limits.max_entries > 0) {
+                    const std::size_t slice_cap =
+                        (options_.limits.max_volumes > std::numeric_limits<std::size_t>::max() - options_.limits.max_entries)
+                            ? std::numeric_limits<std::size_t>::max()
+                            : (options_.limits.max_entries + options_.limits.max_volumes);
+                    if (total_slices_ >= slice_cap) {
+                        return std::unexpected(make_error(
+                            ErrorCode::LimitExceeded,
+                            "archive file-header slice count exceeds DecodeLimits"));
+                    }
+                }
 
                 const DataSlice slice{vol_idx, blk.data_offset, blk.data_size};
                 const bool continued = parsed->info.split_before;
@@ -329,13 +398,39 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                     entries_.back().name == parsed->info.name) {
                     EntryInfo& prev = entries_.back();
                     EntryMeta& prev_meta = meta_.back();
+                    if (!prev_meta.slices.empty() && prev_meta.slices.back().volume_index == vol_idx) {
+                        return std::unexpected(make_error(
+                            ErrorCode::CorruptHeader,
+                            "split file continuation cannot reside in the same volume"));
+                    }
+                    if (options_.limits.max_volumes > 0 && prev_meta.slices.size() >= options_.limits.max_volumes) {
+                        return std::unexpected(make_error(
+                            ErrorCode::LimitExceeded,
+                            "split file slice count exceeds DecodeLimits::max_volumes"));
+                    }
+                    if (prev.is_directory != parsed->info.is_directory ||
+                        prev.is_link != parsed->info.is_link ||
+                        prev_meta.is_file_copy != parsed->is_file_copy ||
+                        prev.is_encrypted != parsed->info.is_encrypted) {
+                        return std::unexpected(make_error(
+                            ErrorCode::CorruptHeader,
+                            "split file continuation metadata mismatch"));
+                    }
+                    if (blk.data_size > std::numeric_limits<std::uint64_t>::max() - prev.packed_size) {
+                        return std::unexpected(make_error(ErrorCode::CorruptHeader, "split file packed size overflow"));
+                    }
                     prev_meta.slices.push_back(slice);
+                    ++total_slices_;
                     prev.packed_size += blk.data_size;
                     prev.split_after = parsed->info.split_after;
                     if (!parsed->info.split_after) {
                         // Final split part carries the whole-file checksums and tweaked-checksum flag.
-                        prev.crc32 = parsed->info.crc32;
-                        prev.blake2sp = parsed->info.blake2sp;
+                        if (parsed->info.crc32.has_value()) {
+                            prev.crc32 = parsed->info.crc32;
+                        }
+                        if (parsed->info.blake2sp.has_value()) {
+                            prev.blake2sp = parsed->info.blake2sp;
+                        }
                         if (prev_meta.encrypt.has_value() && parsed->encrypt.has_value()) {
                             prev_meta.encrypt->tweaked_checksums = parsed->encrypt->tweaked_checksums;
                         }
@@ -351,6 +446,7 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                     m.is_file_copy = parsed->is_file_copy;
                     entries_.push_back(std::move(parsed->info));
                     meta_.push_back(std::move(m));
+                    ++total_slices_;
                 }
                 break;
             }
@@ -378,6 +474,7 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                 return std::unexpected(s.error());
             }
         }
+        ++block_index;
     }
 }
 
@@ -399,9 +496,6 @@ VoidResult Rar5Reader::verify_password() const {
         if (entries_[i].is_encrypted && meta_[i].encrypt.has_value()) {
             auto k = resolve_keys(*meta_[i].encrypt);
             if (!k) return std::unexpected(k.error());
-            if (meta_[i].encrypt->password_check.has_value()) {
-                return {};
-            }
         }
     }
     return {};
@@ -432,11 +526,26 @@ std::uint64_t Rar5Reader::solid_chain_output_size(std::size_t start_idx, std::si
     return total;
 }
 
+void Rar5Reader::ensure_copy_target_index() const {
+    if (copy_target_index_ready_) {
+        return;
+    }
+    copy_target_index_.clear();
+    copy_target_index_.reserve(entries_.size());
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (!meta_[i].is_file_copy && !entries_[i].is_directory && !entries_[i].is_link) {
+            copy_target_index_.try_emplace(normalize_slashes(entries_[i].name), i);
+        }
+    }
+    copy_target_index_ready_ = true;
+}
+
 VoidResult Rar5Reader::decode_single_member(
     std::size_t index,
     Rar5Decoder& decoder,
     Sink* sink,
-    const ExtractOptions& options) {
+    const ExtractOptions& options,
+    std::uint64_t* total_decoded_budget) {
     const EntryInfo& entry = entries_[index];
     const EntryMeta& meta = meta_[index];
 
@@ -444,20 +553,22 @@ VoidResult Rar5Reader::decode_single_member(
         return {};
     }
     if (meta.is_file_copy) {
+        if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+            return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+        }
         if (!entry.redirect_target.has_value()) {
             return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy entry missing target name"));
         }
+        ensure_copy_target_index();
         const std::string wanted_target = normalize_slashes(*entry.redirect_target);
-        // Locate referenced earlier non-copy entry by name and extract its bytes into `sink`.
-        for (std::size_t target_idx = 0; target_idx < index; ++target_idx) {
-            if (!meta_[target_idx].is_file_copy && normalize_slashes(entries_[target_idx].name) == wanted_target) {
-                if (sink == nullptr) {
-                    return {};
-                }
-                return extract_entry(target_idx, *sink, options);
-            }
+        const auto it = copy_target_index_.find(wanted_target);
+        if (it == copy_target_index_.end() || it->second >= index) {
+            return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy target not found in archive: " + *entry.redirect_target));
         }
-        return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy target not found in archive: " + *entry.redirect_target));
+        if (sink == nullptr) {
+            return {};
+        }
+        return extract_entry_internal(it->second, *sink, options, total_decoded_budget);
     }
     if (!entry.size_unknown && options_.limits.max_entry_unpacked_bytes > 0 &&
         entry.unpacked_size > options_.limits.max_entry_unpacked_bytes) {
@@ -489,6 +600,16 @@ VoidResult Rar5Reader::decode_single_member(
     }
 
     auto on_output = [&](std::span<const std::byte> chunk) -> VoidResult {
+        if (total_decoded_budget != nullptr && options_.limits.max_total_unpacked_bytes > 0) {
+            const std::uint64_t limit = options_.limits.max_total_unpacked_bytes;
+            const std::uint64_t n = static_cast<std::uint64_t>(chunk.size());
+            if (n > limit || *total_decoded_budget > limit - n) {
+                return std::unexpected(make_error(
+                    ErrorCode::LimitExceeded,
+                    "total decoded bytes exceed DecodeLimits::max_total_unpacked_bytes"));
+            }
+            *total_decoded_budget += n;
+        }
         if (options.verify_checksum) {
             check.update(chunk);
         }
@@ -533,6 +654,19 @@ VoidResult Rar5Reader::extract_entry(
     std::size_t index,
     Sink& sink,
     const ExtractOptions& options) {
+    std::uint64_t total_decoded = 0;
+    return extract_entry_internal(
+        index,
+        sink,
+        options,
+        options_.limits.max_total_unpacked_bytes > 0 ? &total_decoded : nullptr);
+}
+
+VoidResult Rar5Reader::extract_entry_internal(
+    std::size_t index,
+    Sink& sink,
+    const ExtractOptions& options,
+    std::uint64_t* total_decoded_budget) {
     if (index >= entries_.size()) {
         return std::unexpected(make_error(ErrorCode::InvalidArgument, "entry index out of range"));
     }
@@ -541,7 +675,7 @@ VoidResult Rar5Reader::extract_entry(
     }
     if (meta_[index].is_file_copy) {
         Rar5Decoder unused_decoder;
-        return decode_single_member(index, unused_decoder, &sink, options);
+        return decode_single_member(index, unused_decoder, &sink, options, total_decoded_budget);
     }
 
     const std::size_t start = solid_chain_start(index);
@@ -549,12 +683,15 @@ VoidResult Rar5Reader::extract_entry(
     decoder.set_group_output_hint(solid_chain_output_size(start, index));
 
     for (std::size_t i = start; i <= index; ++i) {
+        if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+            return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+        }
         if (entries_[i].is_directory || entries_[i].is_link) {
             continue;
         }
         Sink* target = (i == index) ? &sink : nullptr;
         // Skip checksum verification on skipped solid predecessors unless desired? Keep verifying to catch corruption early.
-        if (auto r = decode_single_member(i, decoder, target, options); !r) {
+        if (auto r = decode_single_member(i, decoder, target, options, total_decoded_budget); !r) {
             return r;
         }
     }
@@ -568,7 +705,9 @@ VoidResult Rar5Reader::extract_stream(
     // Determine which entries the caller wants so we never decode trailing unwanted solid members.
     const std::size_t n = entries_.size();
     Rar5Decoder decoder;
-    std::uint64_t total_written = 0;
+    std::uint64_t total_decoded = 0;
+    std::uint64_t* decoded_budget =
+        options_.limits.max_total_unpacked_bytes > 0 ? &total_decoded : nullptr;
 
     std::size_t i = 0;
     while (i < n) {
@@ -581,6 +720,9 @@ VoidResult Rar5Reader::extract_stream(
 
         decoder.set_group_output_hint(solid_chain_output_size(chain_start, chain_end - 1));
         for (std::size_t j = chain_start; j < chain_end; ++j) {
+            if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+                return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+            }
             const EntryInfo& e = entries_[j];
             Sink* sink = nullptr;
             if (on_begin) {
@@ -600,15 +742,8 @@ VoidResult Rar5Reader::extract_stream(
                 continue;
             }
 
-            if (sink != nullptr && options_.limits.max_total_unpacked_bytes > 0) {
-                TotalBudgetSink budgeted(sink, total_written, options_.limits.max_total_unpacked_bytes);
-                if (auto r = decode_single_member(j, decoder, &budgeted, options); !r) {
-                    return r;
-                }
-            } else {
-                if (auto r = decode_single_member(j, decoder, sink, options); !r) {
-                    return r;
-                }
+            if (auto r = decode_single_member(j, decoder, sink, options, decoded_budget); !r) {
+                return r;
             }
             if (sink != nullptr && on_end) {
                 if (auto er = on_end(j, e); !er) return er;

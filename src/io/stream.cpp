@@ -24,10 +24,49 @@ VoidResult SeekableStream::read_exact(std::span<std::byte> out) {
 }
 
 MemoryStream::MemoryStream(std::vector<std::byte> data)
-    : owned_(std::move(data)), view_(owned_) {}
+    : owned_(std::move(data)), view_(owned_), owned_mode_(true) {}
 
 MemoryStream::MemoryStream(std::span<const std::byte> borrowed)
-    : view_(borrowed) {}
+    : view_(borrowed), owned_mode_(false) {}
+
+MemoryStream::MemoryStream(const MemoryStream& other)
+    : owned_(other.owned_),
+      view_(other.owned_mode_ ? std::span<const std::byte>(owned_) : other.view_),
+      pos_(other.pos_),
+      owned_mode_(other.owned_mode_) {}
+
+MemoryStream& MemoryStream::operator=(const MemoryStream& other) {
+    if (this != &other) {
+        owned_ = other.owned_;
+        owned_mode_ = other.owned_mode_;
+        view_ = owned_mode_ ? std::span<const std::byte>(owned_) : other.view_;
+        pos_ = other.pos_;
+    }
+    return *this;
+}
+
+MemoryStream::MemoryStream(MemoryStream&& other) noexcept
+    : owned_(std::move(other.owned_)),
+      view_(other.owned_mode_ ? std::span<const std::byte>(owned_) : other.view_),
+      pos_(other.pos_),
+      owned_mode_(other.owned_mode_) {
+    other.view_ = {};
+    other.pos_ = 0;
+    other.owned_mode_ = false;
+}
+
+MemoryStream& MemoryStream::operator=(MemoryStream&& other) noexcept {
+    if (this != &other) {
+        owned_ = std::move(other.owned_);
+        owned_mode_ = other.owned_mode_;
+        view_ = owned_mode_ ? std::span<const std::byte>(owned_) : other.view_;
+        pos_ = other.pos_;
+        other.view_ = {};
+        other.pos_ = 0;
+        other.owned_mode_ = false;
+    }
+    return *this;
+}
 
 Result<std::size_t> MemoryStream::read(std::span<std::byte> out) {
     if (pos_ >= view_.size() || out.empty()) {
@@ -94,7 +133,7 @@ Result<std::size_t> FileStream::read(std::span<std::byte> out) {
 
     impl_->file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(want));
     const auto got = static_cast<std::size_t>(impl_->file.gcount());
-    if (impl_->file.bad()) {
+    if (impl_->file.bad() || (impl_->file.fail() && !impl_->file.eof())) {
         return std::unexpected(make_error(ErrorCode::IoError, "file read failed"));
     }
     if (impl_->file.eof()) {
@@ -107,6 +146,9 @@ Result<std::size_t> FileStream::read(std::span<std::byte> out) {
 VoidResult FileStream::seek(std::uint64_t offset) {
     if (offset > impl_->file_size) {
         return std::unexpected(make_error(ErrorCode::IoError, "seek past end of file"));
+    }
+    if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+        return std::unexpected(make_error(ErrorCode::IoError, "seek offset exceeds streamoff range"));
     }
     impl_->file.clear();
     impl_->file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);

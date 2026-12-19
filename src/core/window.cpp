@@ -25,7 +25,7 @@ void SlidingWindow::reset() noexcept {
     total_written_ = 0;
 }
 
-VoidResult SlidingWindow::copy_match(std::uint64_t distance, std::size_t length) noexcept {
+VoidResult SlidingWindow::copy_match(std::uint64_t distance, std::size_t length) {
     const std::size_t cap = buf_.size();
     if (distance == 0 || distance > cap) {
         return std::unexpected(make_error(ErrorCode::CorruptData, "LZ match distance out of window range"));
@@ -40,7 +40,7 @@ VoidResult SlidingWindow::copy_match(std::uint64_t distance, std::size_t length)
     std::size_t rem = length;
 
     // Fast path: non-overlapping contiguous region without wrap-around.
-    if (dist >= rem && src + rem <= cap && dst + rem <= cap) {
+    if (dist >= rem && rem <= cap - src && rem <= cap - dst) {
         std::memcpy(buf_.data() + dst, buf_.data() + src, rem);
         pos_ = dst + rem;
         if (pos_ == cap) {
@@ -86,7 +86,7 @@ VoidResult SlidingWindow::copy_match(std::uint64_t distance, std::size_t length)
     return {};
 }
 
-VoidResult SlidingWindow::read_range(std::uint64_t start_total_offset, std::span<std::uint8_t> out) const noexcept {
+VoidResult SlidingWindow::read_range(std::uint64_t start_total_offset, std::span<std::uint8_t> out) const {
     const std::size_t cap = buf_.size();
     if (out.empty()) {
         return {};

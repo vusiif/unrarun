@@ -47,6 +47,13 @@ inline bool is_cancelled(const ExtractOptions& opts) noexcept {
     return opts.cancel_flag != nullptr && opts.cancel_flag->load(std::memory_order_relaxed);
 }
 
+inline Error map_truncated_error(Error err, const char* message) {
+    if (err.code == ErrorCode::UnexpectedEof) {
+        return make_error(ErrorCode::CorruptData, message);
+    }
+    return err;
+}
+
 std::uint32_t read_filter_number(BitReader& br) noexcept {
     const std::uint32_t count = br.read_bits_refill(2) + 1u;
     std::uint32_t v = 0;
@@ -71,11 +78,14 @@ VoidResult Rar5Decoder::ensure_window(
 
     const std::uint64_t reach = std::min(dict_size, group_output_hint_);
     const std::uint64_t filter_room = std::min<std::uint64_t>(limits.max_filter_block_bytes, group_output_hint_);
-    const std::uint64_t want64 = reach + kFlushChunk + filter_room + (std::uint64_t{64} << 10);
-    if (want64 > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() - kSlack)) {
+    constexpr std::uint64_t kFixedOverhead = kFlushChunk + (std::uint64_t{64} << 10);
+    const std::uint64_t max_want = static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() - kSlack);
+    if (max_want < kFixedOverhead ||
+        reach > max_want - kFixedOverhead ||
+        filter_room > max_want - kFixedOverhead - reach) {
         return std::unexpected(make_error(ErrorCode::LimitExceeded, "RAR5 window size overflows address space"));
     }
-    const std::size_t want = static_cast<std::size_t>(want64);
+    const std::size_t want = static_cast<std::size_t>(reach + filter_room + kFixedOverhead);
     const std::uint64_t cur = pos();
 
     if (want <= w_) {
@@ -92,8 +102,13 @@ VoidResult Rar5Decoder::ensure_window(
     if (solid && w_ != 0) {
         const std::uint64_t avail = cur - stream_start_;
         keep = static_cast<std::size_t>(std::min<std::uint64_t>(w_, avail));
-        for (std::size_t k = 0; k < keep; ++k) {
-            next_win[k] = win_[ring_idx(cur - keep + k)];
+        if (keep > 0) {
+            const std::size_t start_idx = ring_idx(cur - keep);
+            const std::size_t first = std::min(keep, w_ - start_idx);
+            std::memcpy(next_win.data(), win_.data() + start_idx, first);
+            if (first < keep) {
+                std::memcpy(next_win.data() + first, win_.data(), keep - first);
+            }
         }
     } else {
         stream_start_ = cur;
@@ -106,7 +121,9 @@ VoidResult Rar5Decoder::ensure_window(
     return {};
 }
 
-Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(PackedInput& input) {
+Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(
+    PackedInput& input,
+    const ExtractOptions& extract_opts) {
     std::array<std::byte, 2> head{};
     auto first = input.read(std::span<std::byte>(head.data(), 1));
     if (!first) return std::unexpected(first.error());
@@ -114,7 +131,7 @@ Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(PackedIn
         return std::optional<BlockHeader>{std::nullopt};
     }
     if (auto rest = input.read_exact(std::span<std::byte>(head.data() + 1, 1)); !rest) {
-        return std::unexpected(make_error(ErrorCode::CorruptData, "truncated RAR5 block header"));
+        return std::unexpected(map_truncated_error(std::move(rest.error()), "truncated RAR5 block header"));
     }
 
     const auto flags = std::to_integer<std::uint8_t>(head[0]);
@@ -126,7 +143,7 @@ Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(PackedIn
 
     std::array<std::byte, 3> sz_raw{};
     if (auto r = input.read_exact(std::span<std::byte>(sz_raw.data(), size_bytes)); !r) {
-        return std::unexpected(make_error(ErrorCode::CorruptData, "truncated RAR5 block size"));
+        return std::unexpected(map_truncated_error(std::move(r.error()), "truncated RAR5 block size"));
     }
 
     std::uint8_t x = static_cast<std::uint8_t>(flags ^ check);
@@ -139,6 +156,9 @@ Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(PackedIn
     if (x != 0x5Au) {
         return std::unexpected(make_error(ErrorCode::CorruptData, "RAR5 block header checksum mismatch"));
     }
+    if (payload_size == 0) {
+        return std::unexpected(make_error(ErrorCode::CorruptData, "zero-length RAR5 block"));
+    }
 
     // Read block payload incrementally so a truncated stream claiming 16 MiB does not cause upfront OOM.
     block_payload_.clear();
@@ -146,20 +166,21 @@ Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(PackedIn
     block_payload_.reserve(std::min(payload_size, kInitialReserveCap) + BitReader::kPadBytes);
     std::size_t remaining = payload_size;
     while (remaining > 0) {
+        if (is_cancelled(extract_opts)) {
+            return std::unexpected(make_error(ErrorCode::Cancelled, "extraction cancelled"));
+        }
         const std::size_t chunk = std::min(remaining, kInitialReserveCap);
         const std::size_t old_size = block_payload_.size();
         block_payload_.resize(old_size + chunk);
         auto dst = std::as_writable_bytes(std::span<std::uint8_t>(block_payload_.data() + old_size, chunk));
         if (auto r = input.read_exact(dst); !r) {
-            return std::unexpected(make_error(ErrorCode::CorruptData, "truncated RAR5 block payload"));
+            return std::unexpected(map_truncated_error(std::move(r.error()), "truncated RAR5 block payload"));
         }
         remaining -= chunk;
     }
     block_payload_.resize(payload_size + BitReader::kPadBytes, 0u);
 
-    const std::size_t bit_size = (payload_size == 0)
-        ? 0u
-        : (payload_size - 1u) * 8u + static_cast<std::size_t>(flags & 7u) + 1u;
+    const std::size_t bit_size = (payload_size - 1u) * 8u + static_cast<std::size_t>(flags & 7u) + 1u;
 
     return std::optional<BlockHeader>{BlockHeader{
         .is_last = (flags & 0x40u) != 0u,
@@ -253,7 +274,7 @@ Result<Rar5Decoder::Tables> Rar5Decoder::read_tables(
 
     bool align_mode = false;
     for (const std::uint8_t l : align_span) {
-        if (l != 0u && l != 4u) {
+        if (l != 4u) {
             align_mode = true;
             break;
         }
@@ -308,11 +329,22 @@ VoidResult Rar5Decoder::read_filter(BitReader& br, const DecodeLimits& limits) {
     if (filters_.size() >= limits.max_queued_filters) {
         return std::unexpected(make_error(ErrorCode::LimitExceeded, "RAR5 queued filter count exceeds limit"));
     }
-    filters_.push_back(f);
+    if (filters_.empty() || f.start >= filters_.back().start) {
+        filters_.push_back(f);
+    } else {
+        const auto pos_it = std::upper_bound(
+            filters_.begin(),
+            filters_.end(),
+            f.start,
+            [](std::uint64_t start, const Rar5Filter& existing) noexcept {
+                return start < existing.start;
+            });
+        filters_.insert(pos_it, f);
+    }
     return {};
 }
 
-void Rar5Decoder::copy_match_internal(std::size_t dist, std::size_t len) noexcept {
+void Rar5Decoder::copy_match_internal(std::uint64_t dist, std::size_t len) noexcept {
     // Caller guarantees wp_ < w_ and len <= kMaxMatch and win_.size() == w_ + kSlack.
     const std::uint64_t avail_history = pos() - stream_start_;
     if (dist > avail_history) {
@@ -334,7 +366,7 @@ void Rar5Decoder::copy_match_internal(std::size_t dist, std::size_t len) noexcep
 
     std::uint8_t* dst = win_.data() + wp_;
     if (dist <= wp_) {
-        const std::uint8_t* src = win_.data() + (wp_ - dist);
+        const std::uint8_t* src = win_.data() + (wp_ - static_cast<std::size_t>(dist));
         if (dist >= len) {
             std::memcpy(dst, src, len);
         } else if (dist == 1) {
@@ -345,9 +377,9 @@ void Rar5Decoder::copy_match_internal(std::size_t dist, std::size_t len) noexcep
             }
         }
     } else {
-        const std::size_t d = (dist > w_) ? (dist % w_) : dist;
+        const std::size_t d = static_cast<std::size_t>((dist > w_) ? (dist % w_) : dist);
         std::size_t s = wp_ + w_ - d;
-        if (s + len <= w_) {
+        if (s + len <= w_ && wp_ + len <= s) {
             std::memcpy(dst, win_.data() + s, len);
         } else {
             for (std::size_t i = 0; i < len; ++i) {
@@ -402,7 +434,16 @@ VoidResult Rar5Decoder::run_loop(
                 const std::uint32_t nb = (dslot - 2u) >> 1u;
                 const std::uint64_t base = (std::uint64_t{2u | (dslot & 1u)} << nb) + 1u;
                 if (nb >= 4u && tables.align_mode) {
-                    const std::uint64_t hi = (nb > 4u) ? static_cast<std::uint64_t>(br.read_bits(nb - 4u)) : 0u;
+                    const std::uint32_t extra = nb - 4u;
+                    std::uint64_t hi = 0u;
+                    if (extra > 32u) {
+                        const std::uint64_t hi_top = static_cast<std::uint64_t>(br.read_bits(extra - 32u));
+                        br.refill();
+                        const std::uint64_t hi_bot = static_cast<std::uint64_t>(br.read_bits(32u));
+                        hi = (hi_top << 32u) | hi_bot;
+                    } else if (extra > 0u) {
+                        hi = static_cast<std::uint64_t>(br.read_bits(extra));
+                    }
                     const std::uint32_t lo = tables.align.decode(br);
                     if (lo >= kAlignSymbols) {
                         return std::unexpected(make_error(ErrorCode::CorruptData, "invalid RAR5 align symbol"));
@@ -426,13 +467,16 @@ VoidResult Rar5Decoder::run_loop(
 
             reps_ = {dist, reps_[0], reps_[1], reps_[2]};
             last_len_ = len;
-            copy_match_internal(static_cast<std::size_t>(dist), len);
+            copy_match_internal(dist, len);
             continue;
         }
 
         if (sym == 256u) {
             if (auto r = read_filter(br, limits); !r) {
                 return r;
+            }
+            if (br.bit_pos() > end_bit) {
+                return std::unexpected(make_error(ErrorCode::CorruptData, "RAR5 filter runs past block end"));
             }
             continue;
         }
@@ -441,7 +485,7 @@ VoidResult Rar5Decoder::run_loop(
                 if (reps_[0] == 0 || reps_[0] > dict_size) {
                     return std::unexpected(make_error(ErrorCode::CorruptData, "invalid RAR5 repeat distance"));
                 }
-                copy_match_internal(static_cast<std::size_t>(reps_[0]), last_len_);
+                copy_match_internal(reps_[0], last_len_);
             }
             continue;
         }
@@ -462,7 +506,10 @@ VoidResult Rar5Decoder::run_loop(
         }
         reps_[0] = dist;
         last_len_ = len;
-        copy_match_internal(static_cast<std::size_t>(dist), len);
+        copy_match_internal(dist, len);
+    }
+    if (br.bit_pos() > end_bit) {
+        return std::unexpected(make_error(ErrorCode::CorruptData, "RAR5 symbol runs past block end"));
     }
     return {};
 }
@@ -580,7 +627,7 @@ VoidResult Rar5Decoder::decode_file(
             return std::unexpected(make_error(ErrorCode::Cancelled, "extraction cancelled"));
         }
 
-        auto blk_res = read_block(input);
+        auto blk_res = read_block(input, extract_opts);
         if (!blk_res) {
             return std::unexpected(blk_res.error());
         }
@@ -618,6 +665,9 @@ VoidResult Rar5Decoder::decode_file(
             if (auto r = run_loop(br, *tables_, block.bit_size, stop_wp, dict_size, limits); !r) {
                 return r;
             }
+            if (!size_unknown && pos() > file_end) {
+                wp_ = static_cast<std::size_t>(file_end - lap_);
+            }
             if (wp_ >= w_) {
                 wrap_window();
             }
@@ -639,17 +689,12 @@ VoidResult Rar5Decoder::decode_file(
     if (!size_unknown && pos() < final_end) {
         return std::unexpected(make_error(ErrorCode::CorruptData, "compressed RAR5 data shorter than unpacked size"));
     }
-    if (!size_unknown && pos() > final_end) {
-        if (final_end < lap_) {
-            lap_ -= w_;
-        }
-        wp_ = static_cast<std::size_t>(final_end - lap_);
-    }
 
-    // Drop any filters extending past the end of the file before final flush.
-    std::erase_if(filters_, [final_end](const Rar5Filter& f) {
-        return f.start > final_end || f.length > (final_end - f.start);
-    });
+    for (const Rar5Filter& f : filters_) {
+        if (f.length > 0 && (f.start >= final_end || f.length > final_end - f.start)) {
+            return std::unexpected(make_error(ErrorCode::CorruptData, "unapplied RAR5 filter extends past end of file"));
+        }
+    }
     return flush_upto(final_end, on_output);
 }
 

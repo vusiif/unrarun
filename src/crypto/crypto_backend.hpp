@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "crypto/secure_zero.hpp"
+
 #include <unrarun/error.hpp>
 
 #include <array>
@@ -14,7 +16,40 @@ struct Rar5DerivedKeys {
     std::array<std::uint8_t, 32> aes_key{};
     std::array<std::uint8_t, 32> hash_key{};
     std::array<std::uint8_t, 8> password_check{};
+
+    Rar5DerivedKeys() noexcept = default;
+    ~Rar5DerivedKeys() noexcept {
+        secure_zero(aes_key.data(), aes_key.size());
+        secure_zero(hash_key.data(), hash_key.size());
+        secure_zero(password_check.data(), password_check.size());
+    }
+    Rar5DerivedKeys(const Rar5DerivedKeys&) noexcept = default;
+    Rar5DerivedKeys& operator=(const Rar5DerivedKeys&) noexcept = default;
+    Rar5DerivedKeys(Rar5DerivedKeys&& other) noexcept
+        : aes_key(other.aes_key),
+          hash_key(other.hash_key),
+          password_check(other.password_check) {
+        secure_zero(other.aes_key.data(), other.aes_key.size());
+        secure_zero(other.hash_key.data(), other.hash_key.size());
+        secure_zero(other.password_check.data(), other.password_check.size());
+    }
+    Rar5DerivedKeys& operator=(Rar5DerivedKeys&& other) noexcept {
+        if (this != &other) {
+            aes_key = other.aes_key;
+            hash_key = other.hash_key;
+            password_check = other.password_check;
+            secure_zero(other.aes_key.data(), other.aes_key.size());
+            secure_zero(other.hash_key.data(), other.hash_key.size());
+            secure_zero(other.password_check.data(), other.password_check.size());
+        }
+        return *this;
+    }
 };
+
+/// Clamps a RAR5 password to at most 127 Unicode scalar values when valid UTF-8,
+/// or to at most 127 bytes otherwise.
+[[nodiscard]] std::span<const std::uint8_t> clamp_rar5_password(
+    std::span<const std::uint8_t> password) noexcept;
 
 /// Minimal internal cryptographic backend abstraction.
 /// Default implementation is zero-dependency portable C++23; allows dropping in

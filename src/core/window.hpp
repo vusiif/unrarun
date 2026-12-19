@@ -35,11 +35,11 @@ public:
     /// Copies `length` bytes from `distance` bytes behind the current write position.
     /// Supports overlapping (RLE) matches where `distance < length`.
     /// Note: RAR5 permits distance > total_written (reads zero-initialized window bytes).
-    [[nodiscard]] VoidResult copy_match(std::uint64_t distance, std::size_t length) noexcept;
+    [[nodiscard]] VoidResult copy_match(std::uint64_t distance, std::size_t length);
 
     /// Copies the slice `[start_total_offset, start_total_offset + len)` from the window into `out`.
     /// Caller must guarantee the range has not been overwritten yet.
-    [[nodiscard]] VoidResult read_range(std::uint64_t start_total_offset, std::span<std::uint8_t> out) const noexcept;
+    [[nodiscard]] VoidResult read_range(std::uint64_t start_total_offset, std::span<std::uint8_t> out) const;
 
     /// Direct read-only view of the underlying ring buffer.
     [[nodiscard]] std::span<const std::uint8_t> raw_buffer() const noexcept { return buf_; }

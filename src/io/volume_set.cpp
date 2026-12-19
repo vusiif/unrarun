@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <limits>
+#include <string_view>
 
 namespace unrarun::detail {
 
@@ -59,9 +61,20 @@ Result<SignatureMatch> scan_rar_signature(
         return std::unexpected(make_error(ErrorCode::NotRarArchive, "input smaller than RAR signature"));
     }
 
-    const std::size_t scan_limit = allow_sfx
-        ? static_cast<std::size_t>(std::min<std::uint64_t>(total_size, max_scan_bytes + kRar5Signature.size()))
-        : static_cast<std::size_t>(std::min<std::uint64_t>(total_size, kRar5Signature.size()));
+    std::uint64_t scan_limit_u64 = 0;
+    if (allow_sfx) {
+        const std::uint64_t max_u64 = static_cast<std::uint64_t>(max_scan_bytes);
+        const std::uint64_t sig_u64 = static_cast<std::uint64_t>(kRar5Signature.size());
+        const std::uint64_t with_sig =
+            (max_u64 > std::numeric_limits<std::uint64_t>::max() - sig_u64)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (max_u64 + sig_u64);
+        scan_limit_u64 = std::min<std::uint64_t>(total_size, with_sig);
+    } else {
+        scan_limit_u64 = std::min<std::uint64_t>(total_size, kRar5Signature.size());
+    }
+    const std::size_t scan_limit = static_cast<std::size_t>(
+        std::min<std::uint64_t>(scan_limit_u64, std::numeric_limits<std::size_t>::max()));
 
     constexpr std::size_t kChunk = 16384;
     std::vector<std::byte> buf;
@@ -84,16 +97,20 @@ Result<SignatureMatch> scan_rar_signature(
         const std::size_t max_i = allow_sfx ? valid : std::size_t{1};
 
         for (std::size_t i = 0; i < max_i; ++i) {
+            const std::uint64_t match_offset = file_offset + i;
+            if (allow_sfx && match_offset > static_cast<std::uint64_t>(max_scan_bytes)) {
+                break;
+            }
             if (i + kRar5Signature.size() <= valid &&
                 std::memcmp(buf.data() + i, kRar5Signature.data(), kRar5Signature.size()) == 0) {
-                return SignatureMatch{DetectedFormat::Rar5, file_offset + i};
+                return SignatureMatch{DetectedFormat::Rar5, match_offset};
             }
             if (i + kRar4Signature.size() <= valid &&
                 std::memcmp(buf.data() + i, kRar4Signature.data(), kRar4Signature.size()) == 0) {
                 // Ensure this isn't a RAR5 signature cut off at chunk boundary; if allow_sfx and
                 // i + 8 > valid, wait for next chunk before concluding RAR4.
                 if (i + kRar5Signature.size() <= valid || scanned + *got_res >= scan_limit) {
-                    return SignatureMatch{DetectedFormat::Rar4, file_offset + i};
+                    return SignatureMatch{DetectedFormat::Rar4, match_offset};
                 }
             }
         }
@@ -147,19 +164,24 @@ std::optional<std::pair<VolumeNaming, std::size_t>> VolumeNaming::parse(
         return std::pair{std::move(naming), std::size_t{0}};
     }
 
-    // Old-style continuation: name.r00 .. name.r99 (and .s00.. etc. if needed; handle .rNN first)
+    // Old-style continuation: name.r00 .. name.z99 (or .R00 .. .Z99)
     const auto dot = name.rfind('.');
     if (dot != std::string::npos && dot + 4 == name.size()) {
         const char letter = name[dot + 1];
+        const bool is_lower = (letter >= 'r' && letter <= 'z');
+        const bool is_upper = (letter >= 'R' && letter <= 'Z');
         const std::string_view digits = std::string_view(name).substr(dot + 2, 2);
-        if ((letter == 'r' || letter == 'R') && all_ascii_digits(digits)) {
+        if ((is_lower || is_upper) && all_ascii_digits(digits)) {
             if (auto n = parse_uint(digits)) {
+                const std::size_t letter_off = is_upper
+                    ? static_cast<std::size_t>(letter - 'R')
+                    : static_cast<std::size_t>(letter - 'r');
                 VolumeNaming naming;
                 naming.style = Style::OldStyle;
                 naming.directory = dir;
                 naming.prefix = name.substr(0, dot);
-                naming.ext = (letter == 'R') ? ".RAR" : ".rar";
-                return std::pair{std::move(naming), *n + 1u};
+                naming.ext = is_upper ? ".RAR" : ".rar";
+                return std::pair{std::move(naming), (letter_off * 100u) + *n + 1u};
             }
         }
     }
@@ -183,6 +205,9 @@ std::filesystem::path VolumeNaming::path_for(std::size_t index) const {
             const bool upper = (ext.size() >= 2 && ext[1] == 'R');
             const char base_letter = upper ? 'R' : 'r';
             const std::size_t letter_off = seq / 100u;
+            if (letter_off > 8u) {
+                return {};
+            }
             const std::size_t num = seq % 100u;
             const char c = static_cast<char>(base_letter + static_cast<char>(letter_off));
             fname = prefix + ".";
@@ -201,7 +226,16 @@ VolumeSet::VolumeSet(std::shared_ptr<SeekableStream> single_stream)
     : single_(std::move(single_stream)) {}
 
 VolumeSet::VolumeSet(std::vector<std::filesystem::path> volume_paths)
-    : paths_(std::move(volume_paths)), open_files_(paths_.size()) {}
+    : VolumeSet(std::move(volume_paths), nullptr) {}
+
+VolumeSet::VolumeSet(std::vector<std::filesystem::path> volume_paths, std::unique_ptr<FileStream> initial_stream)
+    : paths_(std::move(volume_paths)), open_files_(paths_.size()), last_used_(paths_.size(), 0u) {
+    if (initial_stream != nullptr && !open_files_.empty()) {
+        open_files_[0] = std::move(initial_stream);
+        last_used_[0] = ++access_seq_;
+        open_count_ = 1u;
+    }
+}
 
 std::size_t VolumeSet::volume_count() const noexcept {
     return single_ ? std::size_t{1} : paths_.size();
@@ -211,6 +245,7 @@ std::uint32_t VolumeSet::add_volume_path(std::filesystem::path path) {
     const auto idx = static_cast<std::uint32_t>(paths_.size());
     paths_.push_back(std::move(path));
     open_files_.push_back(nullptr);
+    last_used_.push_back(0u);
     return idx;
 }
 
@@ -225,12 +260,29 @@ Result<SeekableStream*> VolumeSet::volume(std::uint32_t index) {
         return std::unexpected(make_error(ErrorCode::MissingVolume, "requested volume index not available"));
     }
     if (!open_files_[index]) {
+        if (open_count_ >= kMaxOpenVolumes) {
+            std::size_t victim = open_files_.size();
+            std::uint64_t oldest_seq = std::numeric_limits<std::uint64_t>::max();
+            for (std::size_t i = 0; i < open_files_.size(); ++i) {
+                if (open_files_[i] && last_used_[i] < oldest_seq) {
+                    oldest_seq = last_used_[i];
+                    victim = i;
+                }
+            }
+            if (victim < open_files_.size()) {
+                open_files_[victim].reset();
+                last_used_[victim] = 0u;
+                --open_count_;
+            }
+        }
         auto opened = FileStream::open(paths_[index]);
         if (!opened) {
             return std::unexpected(make_error(ErrorCode::MissingVolume, "failed to open volume: " + opened.error().message));
         }
         open_files_[index] = std::move(*opened);
+        ++open_count_;
     }
+    last_used_[index] = ++access_seq_;
     return open_files_[index].get();
 }
 

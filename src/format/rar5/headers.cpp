@@ -3,6 +3,7 @@
 
 #include "core/endian.hpp"
 #include "core/vint.hpp"
+#include "crypto/secure_zero.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,19 @@ namespace unrarun::detail {
 namespace {
 
 constexpr std::uint64_t kWindowsEpochOffsetTicks = 116444736000000000ULL;
+
+struct ZeroBytesOnExit {
+    std::uint8_t* data = nullptr;
+    std::size_t size = 0;
+    ~ZeroBytesOnExit() {
+        if (data != nullptr && size > 0) {
+            secure_zero(data, size);
+        }
+    }
+    ZeroBytesOnExit(std::uint8_t* ptr, std::size_t len) noexcept : data(ptr), size(len) {}
+    ZeroBytesOnExit(const ZeroBytesOnExit&) = delete;
+    ZeroBytesOnExit& operator=(const ZeroBytesOnExit&) = delete;
+};
 
 void filetime_to_unix(std::uint64_t ft, std::int64_t& secs, std::uint32_t& nanos) noexcept {
     if (ft >= kWindowsEpochOffsetTicks) {
@@ -108,6 +122,14 @@ Result<std::optional<Rar5RawBlock>> read_rar5_block(
             return std::unexpected(make_error(ErrorCode::CorruptHeader, "implausible RAR5 header size"));
         }
 
+        auto cur_pos = stream.tell();
+        if (!cur_pos) return std::unexpected(cur_pos.error());
+        auto total_sz = stream.size();
+        if (!total_sz) return std::unexpected(total_sz.error());
+        if (*cur_pos > *total_sz || header_size > *total_sz - *cur_pos) {
+            return std::unexpected(make_error(ErrorCode::CorruptHeader, "truncated RAR5 header body"));
+        }
+
         std::vector<std::byte> body(static_cast<std::size_t>(header_size));
         if (auto r = stream.read_exact(body); !r) {
             return std::unexpected(make_error(ErrorCode::CorruptHeader, "truncated RAR5 header body"));
@@ -146,6 +168,7 @@ Result<std::optional<Rar5RawBlock>> read_rar5_block(
     std::memcpy(iv.data(), iv_raw.data(), 16);
 
     std::array<std::uint8_t, 16> first_block{};
+    ZeroBytesOnExit first_block_guard(first_block.data(), first_block.size());
     if (auto r = stream.read_exact(std::as_writable_bytes(std::span<std::uint8_t>(first_block))); !r) {
         return std::unexpected(make_error(ErrorCode::CorruptHeader, "truncated encrypted RAR5 header block"));
     }
@@ -161,7 +184,19 @@ Result<std::optional<Rar5RawBlock>> read_rar5_block(
     const std::size_t total_plain = head_len + static_cast<std::size_t>(vint_res->value);
     const std::size_t padded_len = ((total_plain + 15u) / 16u) * 16u;
 
+    if (padded_len > 16u) {
+        auto cur_pos = stream.tell();
+        if (!cur_pos) return std::unexpected(cur_pos.error());
+        auto total_sz = stream.size();
+        if (!total_sz) return std::unexpected(total_sz.error());
+        const std::uint64_t need = static_cast<std::uint64_t>(padded_len - 16u);
+        if (*cur_pos > *total_sz || need > *total_sz - *cur_pos) {
+            return std::unexpected(make_error(ErrorCode::CorruptHeader, "truncated encrypted RAR5 header body"));
+        }
+    }
+
     std::vector<std::uint8_t> decrypted(padded_len);
+    ZeroBytesOnExit decrypted_guard(decrypted.data(), decrypted.size());
     std::memcpy(decrypted.data(), first_block.data(), 16);
     if (padded_len > 16) {
         auto rest_span = std::span<std::uint8_t>(decrypted.data() + 16, padded_len - 16);
@@ -277,6 +312,9 @@ Result<Rar5ParsedFileHeader> parse_rar5_file_header(const Rar5RawBlock& block) {
     const auto algo = static_cast<std::uint8_t>(*comp & 0x3Fu);
     const bool is_solid = (*comp & 0x40u) != 0u;
     const auto method = static_cast<std::uint8_t>((*comp >> 7u) & 0x07u);
+    if (method > 5u) {
+        return std::unexpected(make_error(ErrorCode::UnsupportedFeature, "unsupported RAR5 compression method"));
+    }
 
     std::uint64_t dict_size = 0;
     std::uint8_t effective_algo = algo;
@@ -284,7 +322,11 @@ Result<Rar5ParsedFileHeader> parse_rar5_file_header(const Rar5RawBlock& block) {
         const auto dict_power = static_cast<unsigned>((*comp >> 10u) & 0x0Fu);
         dict_size = std::uint64_t{0x20000u} << dict_power;
     } else if (algo == 1u) {
-        const auto dict_power = static_cast<unsigned>(std::min<std::uint64_t>((*comp >> 10u) & 0x1Fu, 23u));
+        const std::uint64_t raw_power = (*comp >> 10u) & 0x1Fu;
+        if (method != 0u && raw_power > 23u) {
+            return std::unexpected(make_error(ErrorCode::UnsupportedFeature, "unsupported RAR5 dictionary size exponent"));
+        }
+        const auto dict_power = static_cast<unsigned>(std::min<std::uint64_t>(raw_power, 23u));
         const std::uint64_t base = std::uint64_t{0x20000u} << dict_power;
         const std::uint64_t inc = (*comp >> 15u) & 0x1Fu;
         dict_size = base + (base / 32u) * inc;
@@ -393,12 +435,17 @@ Result<Rar5ParsedFileHeader> parse_rar5_file_header(const Rar5RawBlock& block) {
                             const std::size_t skip_fields =
                                 ((*tflags & 0x04u) != 0u ? 1u : 0u) +
                                 ((*tflags & 0x08u) != 0u ? 1u : 0u);
-                            if (rcur.remaining() >= skip_fields * 4u + 4u) {
-                                (void)rcur.skip(skip_fields * 4u);
-                                if (auto ns = rcur.read_le32()) {
-                                    nanos = std::min<std::uint32_t>(*ns, 999999999u);
-                                }
+                            if (rcur.remaining() < skip_fields * 4u + 4u) {
+                                return std::unexpected(make_error(ErrorCode::CorruptHeader, "truncated RAR5 unix nanosecond timestamp"));
                             }
+                            (void)rcur.skip(skip_fields * 4u);
+                            auto ns = rcur.read_le32();
+                            if (!ns) return std::unexpected(ns.error());
+                            const std::uint32_t masked_ns = *ns & 0x3FFFFFFFu;
+                            if (masked_ns >= 1000000000u) {
+                                return std::unexpected(make_error(ErrorCode::CorruptHeader, "invalid RAR5 unix nanosecond timestamp"));
+                            }
+                            nanos = masked_ns;
                         }
                         e.mtime_unix_seconds = static_cast<std::int64_t>(*secs);
                         e.mtime_nanoseconds = nanos;
@@ -433,6 +480,7 @@ Result<Rar5ParsedFileHeader> parse_rar5_file_header(const Rar5RawBlock& block) {
                     parsed.is_file_copy = true;
                     e.is_link = false;
                 } else {
+                    parsed.is_file_copy = false;
                     e.is_link = true;
                 }
                 break;

@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace unrarun::detail {
@@ -21,6 +22,13 @@ class Rar5Reader final : public FormatReader {
 public:
     [[nodiscard]] static Result<std::unique_ptr<Rar5Reader>> open_file(
         const std::filesystem::path& path,
+        std::uint64_t signature_offset,
+        const OpenOptions& options,
+        const CryptoBackend& crypto = default_crypto_backend());
+
+    [[nodiscard]] static Result<std::unique_ptr<Rar5Reader>> open_file(
+        const std::filesystem::path& path,
+        std::unique_ptr<FileStream> initial_stream,
         std::uint64_t signature_offset,
         const OpenOptions& options,
         const CryptoBackend& crypto = default_crypto_backend());
@@ -64,11 +72,18 @@ private:
     [[nodiscard]] Result<Rar5DerivedKeys> resolve_keys(const Rar5EncryptParams& params) const;
     [[nodiscard]] std::size_t solid_chain_start(std::size_t index) const noexcept;
     [[nodiscard]] std::uint64_t solid_chain_output_size(std::size_t start_idx, std::size_t end_inclusive) const noexcept;
+    [[nodiscard]] VoidResult extract_entry_internal(
+        std::size_t index,
+        Sink& sink,
+        const ExtractOptions& options,
+        std::uint64_t* total_decoded_budget);
+    void ensure_copy_target_index() const;
     [[nodiscard]] VoidResult decode_single_member(
         std::size_t index,
         Rar5Decoder& decoder,
         Sink* sink,
-        const ExtractOptions& options);
+        const ExtractOptions& options,
+        std::uint64_t* total_decoded_budget);
 
     VolumeSet volumes_;
     OpenOptions options_;
@@ -77,6 +92,9 @@ private:
 
     std::vector<EntryInfo> entries_;
     std::vector<EntryMeta> meta_;
+    std::size_t total_slices_ = 0;
+    mutable bool copy_target_index_ready_ = false;
+    mutable std::unordered_map<std::string, std::size_t> copy_target_index_;
     bool is_solid_ = false;
     bool is_multi_volume_ = false;
     bool has_encrypted_headers_ = false;
