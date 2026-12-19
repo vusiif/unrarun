@@ -41,6 +41,8 @@ struct EntryInfo {
 
     std::optional<std::uint32_t> crc32;
     std::optional<std::array<std::uint8_t, 32>> blake2sp;
+    /// Redirection target path (UTF-8) for symlinks, hardlinks, or `-oi` file copies, when present.
+    std::optional<std::string> redirect_target;
 };
 
 } // namespace unrarun

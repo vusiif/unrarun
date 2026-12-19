@@ -54,6 +54,7 @@ private:
         std::vector<DataSlice> slices;
         std::optional<Rar5EncryptParams> encrypt;
         std::uint8_t effective_algo = 0;
+        bool is_file_copy = false;
     };
 
     Rar5Reader(VolumeSet volumes, const OpenOptions& options, const CryptoBackend& crypto);

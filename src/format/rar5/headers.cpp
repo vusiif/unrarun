@@ -415,8 +415,26 @@ Result<Rar5ParsedFileHeader> parse_rar5_file_header(const Rar5RawBlock& block) {
                 break;
             }
             case 5u: {
-                // Redirection record (symlink / junction / hardlink / copy)
-                e.is_link = true;
+                // Redirection record: type (1=Unix sym, 2=Win sym, 3=junction, 4=hardlink, 5=file copy), flags, name_len, target
+                auto rdtype = rcur.read_vint();
+                if (!rdtype) return std::unexpected(rdtype.error());
+                auto rdflags = rcur.read_vint();
+                if (!rdflags) return std::unexpected(rdflags.error());
+                (void)rdflags;
+                auto tlen = rcur.read_vint();
+                if (!tlen) return std::unexpected(tlen.error());
+                if (*tlen > rcur.remaining()) {
+                    return std::unexpected(make_error(ErrorCode::CorruptHeader, "RAR5 redirect target overflows record"));
+                }
+                auto tbytes = rcur.read_bytes(static_cast<std::size_t>(*tlen));
+                if (!tbytes) return std::unexpected(tbytes.error());
+                e.redirect_target = std::string(reinterpret_cast<const char*>(tbytes->data()), tbytes->size());
+                if (*rdtype == 5u) {
+                    parsed.is_file_copy = true;
+                    e.is_link = false;
+                } else {
+                    e.is_link = true;
+                }
                 break;
             }
             default:

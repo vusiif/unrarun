@@ -311,6 +311,7 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                     m.slices.push_back(slice);
                     m.encrypt = parsed->encrypt;
                     m.effective_algo = parsed->effective_algo;
+                    m.is_file_copy = parsed->is_file_copy;
                     entries_.push_back(std::move(parsed->info));
                     meta_.push_back(std::move(m));
                 }
@@ -404,6 +405,21 @@ VoidResult Rar5Reader::decode_single_member(
 
     if (entry.is_directory || entry.is_link) {
         return {};
+    }
+    if (meta.is_file_copy) {
+        if (!entry.redirect_target.has_value()) {
+            return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy entry missing target name"));
+        }
+        // Locate referenced earlier non-copy entry by name and extract its bytes into `sink`.
+        for (std::size_t target_idx = 0; target_idx < index; ++target_idx) {
+            if (!meta_[target_idx].is_file_copy && entries_[target_idx].name == *entry.redirect_target) {
+                if (sink == nullptr) {
+                    return {};
+                }
+                return extract_entry(target_idx, *sink, options);
+            }
+        }
+        return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy target not found in archive: " + *entry.redirect_target));
     }
     if (entry.split_before || entry.split_after) {
         return std::unexpected(make_error(ErrorCode::MissingVolume, "archive entry is incomplete (missing volume)"));

@@ -82,6 +82,9 @@ endif()
 if(UNRARUN_BUILD_CLI)
     add_executable(unrarun-cli src/cli/main.cpp)
     target_link_libraries(unrarun-cli PRIVATE unrarun::unrarun)
+    if(WIN32)
+        target_link_libraries(unrarun-cli PRIVATE shell32)
+    endif()
     set_target_properties(unrarun-cli PROPERTIES
         CXX_STANDARD 23
         CXX_STANDARD_REQUIRED ON

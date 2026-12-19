@@ -52,6 +52,8 @@ struct Rar5ParsedFileHeader {
     std::optional<Rar5EncryptParams> encrypt;
     /// Effective LZ algorithm version (0 = 64 dist symbols, 1 = 80 dist symbols).
     std::uint8_t effective_algo = 0;
+    /// True when extra record 0x05 is a RAR5 file-copy reference (redir_type == 5, WinRAR `-oi`).
+    bool is_file_copy = false;
 };
 
 /// Reads the next RAR5 block header from `stream` (plain if `header_key == nullptr`,
