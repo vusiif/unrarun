@@ -14,6 +14,12 @@ struct DecodeLimits {
     std::uint64_t max_dictionary_bytes = std::uint64_t{256} << 20;
     /// Maximum allowed uncompressed size per entry (0 = unlimited).
     std::uint64_t max_entry_unpacked_bytes = 0;
+    /// Maximum allowed total uncompressed bytes across an archive extraction (0 = unlimited).
+    std::uint64_t max_total_unpacked_bytes = 0;
+    /// Maximum allowed entries parsed from archive headers.
+    std::size_t max_entries = 1000000;
+    /// Maximum allowed volumes in a multi-volume set.
+    std::size_t max_volumes = 10000;
     /// Maximum allowed RAR5 header size (format maximum is 2 MiB).
     std::size_t max_header_bytes = std::size_t{2} << 20;
     /// Maximum prefix bytes to scan for an SFX RAR signature.
@@ -24,6 +30,10 @@ struct DecodeLimits {
     std::uint32_t max_filter_block_bytes = std::uint32_t{4} << 20;
     /// Maximum queued filters per entry.
     std::size_t max_queued_filters = 8192;
+    /// Maximum archive entry path byte length for safe extraction.
+    std::size_t max_path_bytes = 4096;
+    /// Maximum archive entry directory nesting depth for safe extraction.
+    std::size_t max_path_depth = 128;
 };
 
 struct OpenOptions {

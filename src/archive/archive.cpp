@@ -9,6 +9,16 @@
 #include <chrono>
 #include <fstream>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace unrarun {
 
 Archive::Archive(std::unique_ptr<detail::FormatReader> reader) : reader_(std::move(reader)) {}
@@ -183,15 +193,77 @@ VoidResult Archive::extract_all(
         }
     } file_sink;
 
+    std::filesystem::path canon_dest = std::filesystem::weakly_canonical(dest_dir, ec);
+    if (ec) {
+        return std::unexpected(make_error(ErrorCode::IoError, "failed to canonicalize destination directory: " + ec.message()));
+    }
+
+    auto is_within_root = [](const std::filesystem::path& root, const std::filesystem::path& candidate) -> bool {
+        auto r_it = root.begin();
+        auto c_it = candidate.begin();
+        for (; r_it != root.end(); ++r_it, ++c_it) {
+            if (c_it == candidate.end() || *r_it != *c_it) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto verify_no_reparse_escape = [&](const std::filesystem::path& target) -> VoidResult {
+        std::error_code sym_ec;
+        const auto rel = target.lexically_relative(dest_dir);
+        std::filesystem::path cur = dest_dir;
+        for (const auto& part : rel) {
+            cur /= part;
+#ifdef _WIN32
+            const DWORD attrs = GetFileAttributesW(cur.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                break;
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidPath, "refusing to traverse or overwrite Windows reparse point / junction"));
+            }
+#endif
+            const auto st = std::filesystem::symlink_status(cur, sym_ec);
+            if (sym_ec || st.type() == std::filesystem::file_type::not_found) {
+                // Path component does not exist yet — safe to create below.
+                sym_ec.clear();
+                break;
+            }
+            if (std::filesystem::is_symlink(st)) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidPath, "refusing to traverse or overwrite pre-existing symlink"));
+            }
+            // Defend against Windows NTFS junctions / mount points / reparse points, which
+            // std::filesystem::is_symlink() may report as regular directories on MinGW/MSVC.
+            const auto resolved = std::filesystem::canonical(cur, sym_ec);
+            if (sym_ec) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidPath, "failed to resolve existing path component: " + sym_ec.message()));
+            }
+            const auto expected_canon = canon_dest / cur.lexically_relative(dest_dir);
+            if (!is_within_root(canon_dest, resolved) || resolved != expected_canon) {
+                return std::unexpected(make_error(
+                    ErrorCode::InvalidPath, "refusing to traverse pre-existing junction or reparse point"));
+            }
+        }
+        return {};
+    };
+
+    const auto& lim = reader_->limits();
     auto res = reader_->extract_stream(
         [&](std::size_t, const EntryInfo& e) -> Result<Sink*> {
             if (e.is_link) {
-                // Skip symlinks/hardlinks defensively to avoid symlink escape attacks.
+                // Skip symlinks/hardlinks/junctions defensively to avoid link escape attacks.
                 return nullptr;
             }
-            auto safe = detail::resolve_safe_extract_path(dest_dir, e.name);
+            auto safe = detail::resolve_safe_extract_path(dest_dir, e.name, lim.max_path_bytes, lim.max_path_depth);
             if (!safe) {
                 return std::unexpected(safe.error());
+            }
+            if (auto sym_check = verify_no_reparse_escape(*safe); !sym_check) {
+                return std::unexpected(sym_check.error());
             }
             if (e.is_directory) {
                 std::error_code dir_ec;

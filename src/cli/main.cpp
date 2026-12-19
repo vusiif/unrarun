@@ -83,6 +83,12 @@ int main(int argc, char* argv[]) {
             open_opts.password = args[++i];
         } else if (arg.starts_with("-p") && arg.size() > 2) {
             open_opts.password = std::string(arg.substr(2));
+        } else if (arg == "--max-dict" && i + 1 < args.size()) {
+            open_opts.limits.max_dictionary_bytes = std::stoull(args[++i]);
+        } else if (arg == "--max-entry" && i + 1 < args.size()) {
+            open_opts.limits.max_entry_unpacked_bytes = std::stoull(args[++i]);
+        } else if (arg == "--max-total" && i + 1 < args.size()) {
+            open_opts.limits.max_total_unpacked_bytes = std::stoull(args[++i]);
         } else if (arg == "-f") {
             extract_opts.overwrite_existing = true;
         } else {
@@ -118,7 +124,7 @@ int main(int argc, char* argv[]) {
                   << "\n";
         for (std::size_t i = 0; i < arch.entries().size(); ++i) {
             const auto& e = arch.entries()[i];
-            std::cout << (e.is_directory ? 'D' : (e.is_link ? 'L' : '-'))
+            std::cout << (e.is_link ? 'L' : (e.is_directory ? 'D' : '-'))
                       << (e.is_encrypted ? '*' : ' ')
                       << " m" << static_cast<int>(e.method)
                       << " " << e.unpacked_size

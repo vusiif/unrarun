@@ -2,8 +2,8 @@
 #include "core/safe_path.hpp"
 
 #include <algorithm>
-#include <array>
 #include <cctype>
+#include <cstdint>
 #include <string>
 
 namespace unrarun::detail {
@@ -11,10 +11,8 @@ namespace unrarun::detail {
 namespace {
 
 bool is_windows_reserved_name(std::string_view component) noexcept {
-    // Strip everything from first '.' onward (e.g., "NUL.txt" is still reserved on Windows).
     const auto dot = component.find('.');
     std::string_view stem = (dot == std::string_view::npos) ? component : component.substr(0, dot);
-    // Trim trailing spaces when checking base name
     while (!stem.empty() && stem.back() == ' ') {
         stem.remove_suffix(1);
     }
@@ -41,7 +39,7 @@ bool is_windows_reserved_name(std::string_view component) noexcept {
 bool has_forbidden_windows_char(std::string_view component) noexcept {
     for (const char raw_ch : component) {
         const auto ch = static_cast<unsigned char>(raw_ch);
-        if (ch < 0x20u) {
+        if (ch < 0x20u || ch == 0x7Fu) {
             return true;
         }
         switch (ch) {
@@ -62,14 +60,63 @@ bool has_forbidden_windows_char(std::string_view component) noexcept {
 
 } // namespace
 
+bool is_valid_utf8(std::string_view s) noexcept {
+    std::size_t i = 0;
+    const std::size_t n = s.size();
+    while (i < n) {
+        const auto b0 = static_cast<std::uint8_t>(s[i]);
+        if (b0 <= 0x7Fu) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= n) return false;
+            const auto b1 = static_cast<std::uint8_t>(s[i + 1]);
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            i += 2;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2 >= n) return false;
+            const auto b1 = static_cast<std::uint8_t>(s[i + 1]);
+            const auto b2 = static_cast<std::uint8_t>(s[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xE0u && b1 < 0xA0u) return false; // overlong
+            if (b0 == 0xEDu && b1 >= 0xA0u) return false; // UTF-16 surrogate U+D800..U+DFFF
+            i += 3;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3 >= n) return false;
+            const auto b1 = static_cast<std::uint8_t>(s[i + 1]);
+            const auto b2 = static_cast<std::uint8_t>(s[i + 2]);
+            const auto b3 = static_cast<std::uint8_t>(s[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            if (b0 == 0xF0u && b1 < 0x90u) return false; // overlong
+            if (b0 == 0xF4u && b1 > 0x8Fu) return false; // > U+10FFFF
+            i += 4;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
 Result<std::filesystem::path> resolve_safe_extract_path(
     const std::filesystem::path& dest_root,
-    std::string_view archive_entry_name) {
+    std::string_view archive_entry_name,
+    std::size_t max_path_bytes,
+    std::size_t max_path_depth) {
     if (archive_entry_name.empty()) {
         return std::unexpected(make_error(ErrorCode::InvalidPath, "empty archive entry path"));
     }
+    if (max_path_bytes > 0 && archive_entry_name.size() > max_path_bytes) {
+        return std::unexpected(make_error(ErrorCode::LimitExceeded, "archive entry path exceeds max_path_bytes"));
+    }
+    if (!is_valid_utf8(archive_entry_name)) {
+        return std::unexpected(make_error(ErrorCode::InvalidPath, "archive entry path is not valid UTF-8"));
+    }
 
-    // Reject absolute POSIX/Windows paths or UNC prefixes immediately.
     if (archive_entry_name.front() == '/' || archive_entry_name.front() == '\\') {
         return std::unexpected(make_error(ErrorCode::InvalidPath, "absolute archive entry path rejected"));
     }
@@ -79,10 +126,10 @@ Result<std::filesystem::path> resolve_safe_extract_path(
 
     std::filesystem::path rel;
     std::size_t pos = 0;
-    bool has_component = false;
+    std::size_t depth = 0;
 
     while (pos <= archive_entry_name.size()) {
-        std::size_t next = archive_entry_name.find_first_of("/\\", pos);
+        const std::size_t next = archive_entry_name.find_first_of("/\\", pos);
         const bool at_end = (next == std::string_view::npos);
         const std::string_view part = at_end
             ? archive_entry_name.substr(pos)
@@ -101,9 +148,12 @@ Result<std::filesystem::path> resolve_safe_extract_path(
             if (is_windows_reserved_name(part)) {
                 return std::unexpected(make_error(ErrorCode::InvalidPath, "Windows reserved device name rejected"));
             }
+            ++depth;
+            if (max_path_depth > 0 && depth > max_path_depth) {
+                return std::unexpected(make_error(ErrorCode::LimitExceeded, "archive entry path exceeds max_path_depth"));
+            }
             const std::u8string u8part(reinterpret_cast<const char8_t*>(part.data()), part.size());
             rel /= std::filesystem::path(u8part);
-            has_component = true;
         }
 
         if (at_end) {
@@ -112,7 +162,7 @@ Result<std::filesystem::path> resolve_safe_extract_path(
         pos = next + 1;
     }
 
-    if (!has_component) {
+    if (depth == 0) {
         return std::unexpected(make_error(ErrorCode::InvalidPath, "archive entry path resolves to empty relative path"));
     }
 

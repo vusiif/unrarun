@@ -37,6 +37,7 @@ public:
     [[nodiscard]] bool is_multi_volume() const noexcept override { return is_multi_volume_; }
     [[nodiscard]] bool has_encrypted_headers() const noexcept override { return has_encrypted_headers_; }
     [[nodiscard]] bool needs_password() const noexcept override;
+    [[nodiscard]] const DecodeLimits& limits() const noexcept override { return options_.limits; }
     [[nodiscard]] VoidResult verify_password() const override;
 
     [[nodiscard]] VoidResult extract_entry(

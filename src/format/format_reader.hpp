@@ -24,6 +24,7 @@ public:
     [[nodiscard]] virtual bool is_multi_volume() const noexcept = 0;
     [[nodiscard]] virtual bool has_encrypted_headers() const noexcept = 0;
     [[nodiscard]] virtual bool needs_password() const noexcept = 0;
+    [[nodiscard]] virtual const DecodeLimits& limits() const noexcept = 0;
     [[nodiscard]] virtual VoidResult verify_password() const = 0;
 
     [[nodiscard]] virtual VoidResult extract_entry(

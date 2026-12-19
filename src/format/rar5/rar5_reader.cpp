@@ -127,6 +127,37 @@ Error map_encrypted_decode_error(const Rar5EncryptParams* enc, Error err) {
     return err;
 }
 
+std::string normalize_slashes(std::string_view s) {
+    std::string out(s);
+    std::replace(out.begin(), out.end(), '\\', '/');
+    return out;
+}
+
+class TotalBudgetSink final : public Sink {
+public:
+    TotalBudgetSink(Sink* inner, std::uint64_t& total_written, std::uint64_t limit) noexcept
+        : inner_(inner), total_written_(&total_written), limit_(limit) {}
+
+    VoidResult write(std::span<const std::byte> data) override {
+        if (limit_ > 0) {
+            if (data.size() > limit_ || *total_written_ > limit_ - data.size()) {
+                return std::unexpected(make_error(
+                    ErrorCode::LimitExceeded, "total extracted bytes exceed DecodeLimits::max_total_unpacked_bytes"));
+            }
+        }
+        *total_written_ += data.size();
+        if (inner_ != nullptr) {
+            return inner_->write(data);
+        }
+        return {};
+    }
+
+private:
+    Sink* inner_ = nullptr;
+    std::uint64_t* total_written_ = nullptr;
+    std::uint64_t limit_ = 0;
+};
+
 } // namespace
 
 Rar5Reader::Rar5Reader(VolumeSet volumes, const OpenOptions& options, const CryptoBackend& crypto)
@@ -191,6 +222,9 @@ Result<std::unique_ptr<Rar5Reader>> Rar5Reader::open_file(
 
             std::size_t next_vol = 1u;
             while (more) {
+                if (options.limits.max_volumes > 0 && reader->volumes_.volume_count() >= options.limits.max_volumes) {
+                    return std::unexpected(make_error(ErrorCode::LimitExceeded, "multi-volume count exceeds DecodeLimits"));
+                }
                 const auto next_path = naming.path_for(next_vol);
                 if (!std::filesystem::exists(next_path)) {
                     // Leave split_after=true on incomplete entry so extraction reports MissingVolume cleanly.
@@ -307,6 +341,9 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                         }
                     }
                 } else {
+                    if (options_.limits.max_entries > 0 && entries_.size() >= options_.limits.max_entries) {
+                        return std::unexpected(make_error(ErrorCode::LimitExceeded, "archive entry count exceeds DecodeLimits"));
+                    }
                     EntryMeta m;
                     m.slices.push_back(slice);
                     m.encrypt = parsed->encrypt;
@@ -410,9 +447,10 @@ VoidResult Rar5Reader::decode_single_member(
         if (!entry.redirect_target.has_value()) {
             return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy entry missing target name"));
         }
+        const std::string wanted_target = normalize_slashes(*entry.redirect_target);
         // Locate referenced earlier non-copy entry by name and extract its bytes into `sink`.
         for (std::size_t target_idx = 0; target_idx < index; ++target_idx) {
-            if (!meta_[target_idx].is_file_copy && entries_[target_idx].name == *entry.redirect_target) {
+            if (!meta_[target_idx].is_file_copy && normalize_slashes(entries_[target_idx].name) == wanted_target) {
                 if (sink == nullptr) {
                     return {};
                 }
@@ -420,6 +458,10 @@ VoidResult Rar5Reader::decode_single_member(
             }
         }
         return std::unexpected(make_error(ErrorCode::CorruptHeader, "file-copy target not found in archive: " + *entry.redirect_target));
+    }
+    if (!entry.size_unknown && options_.limits.max_entry_unpacked_bytes > 0 &&
+        entry.unpacked_size > options_.limits.max_entry_unpacked_bytes) {
+        return std::unexpected(make_error(ErrorCode::LimitExceeded, "entry unpacked size exceeds DecodeLimits"));
     }
     if (entry.split_before || entry.split_after) {
         return std::unexpected(make_error(ErrorCode::MissingVolume, "archive entry is incomplete (missing volume)"));
@@ -497,6 +539,10 @@ VoidResult Rar5Reader::extract_entry(
     if (entries_[index].is_directory || entries_[index].is_link) {
         return {};
     }
+    if (meta_[index].is_file_copy) {
+        Rar5Decoder unused_decoder;
+        return decode_single_member(index, unused_decoder, &sink, options);
+    }
 
     const std::size_t start = solid_chain_start(index);
     Rar5Decoder decoder;
@@ -522,6 +568,7 @@ VoidResult Rar5Reader::extract_stream(
     // Determine which entries the caller wants so we never decode trailing unwanted solid members.
     const std::size_t n = entries_.size();
     Rar5Decoder decoder;
+    std::uint64_t total_written = 0;
 
     std::size_t i = 0;
     while (i < n) {
@@ -532,11 +579,6 @@ VoidResult Rar5Reader::extract_stream(
             ++chain_end;
         }
 
-        // First query caller sinks? Wait: to preserve archive order for callbacks,
-        // call on_begin for each entry in order, buffering nothing and decoding lazily only up to wanted entries.
-        // For solid chains, we inspect which entries in the chain are needed by probing sequentially,
-        // or decode eagerly as callbacks request them. Because BeginCallback may open files on disk,
-        // invoke BeginCallback right before decoding each member (and skip decoding a solid chain only if none wanted).
         decoder.set_group_output_hint(solid_chain_output_size(chain_start, chain_end - 1));
         for (std::size_t j = chain_start; j < chain_end; ++j) {
             const EntryInfo& e = entries_[j];
@@ -553,14 +595,20 @@ VoidResult Rar5Reader::extract_stream(
                 continue;
             }
 
-            // If this member is skipped AND no later solid member in this chain exists, skip decoding completely!
             const bool has_solid_follower = (j + 1 < chain_end);
             if (sink == nullptr && !has_solid_follower) {
                 continue;
             }
 
-            if (auto r = decode_single_member(j, decoder, sink, options); !r) {
-                return r;
+            if (sink != nullptr && options_.limits.max_total_unpacked_bytes > 0) {
+                TotalBudgetSink budgeted(sink, total_written, options_.limits.max_total_unpacked_bytes);
+                if (auto r = decode_single_member(j, decoder, &budgeted, options); !r) {
+                    return r;
+                }
+            } else {
+                if (auto r = decode_single_member(j, decoder, sink, options); !r) {
+                    return r;
+                }
             }
             if (sink != nullptr && on_end) {
                 if (auto er = on_end(j, e); !er) return er;

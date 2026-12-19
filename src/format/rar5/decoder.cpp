@@ -140,13 +140,22 @@ Result<std::optional<Rar5Decoder::BlockHeader>> Rar5Decoder::read_block(PackedIn
         return std::unexpected(make_error(ErrorCode::CorruptData, "RAR5 block header checksum mismatch"));
     }
 
-    block_payload_.assign(payload_size + BitReader::kPadBytes, 0u);
-    if (payload_size > 0) {
-        auto dst = std::as_writable_bytes(std::span<std::uint8_t>(block_payload_.data(), payload_size));
+    // Read block payload incrementally so a truncated stream claiming 16 MiB does not cause upfront OOM.
+    block_payload_.clear();
+    constexpr std::size_t kInitialReserveCap = std::size_t{64} << 10;
+    block_payload_.reserve(std::min(payload_size, kInitialReserveCap) + BitReader::kPadBytes);
+    std::size_t remaining = payload_size;
+    while (remaining > 0) {
+        const std::size_t chunk = std::min(remaining, kInitialReserveCap);
+        const std::size_t old_size = block_payload_.size();
+        block_payload_.resize(old_size + chunk);
+        auto dst = std::as_writable_bytes(std::span<std::uint8_t>(block_payload_.data() + old_size, chunk));
         if (auto r = input.read_exact(dst); !r) {
             return std::unexpected(make_error(ErrorCode::CorruptData, "truncated RAR5 block payload"));
         }
+        remaining -= chunk;
     }
+    block_payload_.resize(payload_size + BitReader::kPadBytes, 0u);
 
     const std::size_t bit_size = (payload_size == 0)
         ? 0u
@@ -266,7 +275,14 @@ VoidResult Rar5Decoder::read_filter(BitReader& br, const DecodeLimits& limits) {
     const std::uint32_t raw_type = br.read_bits_refill(3);
 
     Rar5Filter f;
-    f.start = pos() + offset;
+    const std::uint64_t cur_pos = pos();
+    if (offset > UINT64_MAX - cur_pos) {
+        return std::unexpected(make_error(ErrorCode::CorruptData, "RAR5 filter offset overflow"));
+    }
+    f.start = cur_pos + offset;
+    if (length > UINT64_MAX - f.start) {
+        return std::unexpected(make_error(ErrorCode::CorruptData, "RAR5 filter end overflow"));
+    }
     f.length = length;
     switch (raw_type) {
         case 0u:
@@ -554,6 +570,9 @@ VoidResult Rar5Decoder::decode_file(
     filters_.clear();
     file_start_ = pos();
     flushed_ = file_start_;
+    if (!size_unknown && unpacked_size > UINT64_MAX - file_start_) {
+        return std::unexpected(make_error(ErrorCode::CorruptHeader, "entry unpacked size overflows stream offset"));
+    }
     const std::uint64_t file_end = size_unknown ? UINT64_MAX : (file_start_ + unpacked_size);
 
     while (pos() < file_end) {
