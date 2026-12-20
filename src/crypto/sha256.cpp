@@ -75,6 +75,7 @@ void sha256_compress_state(std::array<std::uint32_t, 8>& state, const std::uint8
     state[5] += f;
     state[6] += g;
     state[7] += h;
+    secure_zero(w.data(), sizeof(w));
 }
 
 } // namespace

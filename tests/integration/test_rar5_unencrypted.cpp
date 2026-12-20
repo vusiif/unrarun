@@ -74,7 +74,7 @@ void verify_archive_matches_dir(
 
 TEST_CASE("rar5_many_blocks_solid_winrar712") {
     const auto path = unrarun::test::rarchive_data_dir() / "generated" / "many-blocks.rar";
-    if (!std::filesystem::exists(path)) return;
+    if (!std::filesystem::exists(path)) SKIP("missing fixture: generated/many-blocks.rar");
 
     auto arch_res = Archive::open(path);
     CHECK(arch_res.has_value());
@@ -91,7 +91,7 @@ TEST_CASE("rar5_many_blocks_solid_winrar712") {
 
 TEST_CASE("rar5_multivolume_new_style_and_middle_volume_open") {
     const auto dir = unrarun::test::rarchive_data_dir() / "volumes";
-    if (!std::filesystem::exists(dir / "vol.part1.rar")) return;
+    if (!std::filesystem::exists(dir / "vol.part1.rar")) SKIP("missing fixture: volumes/vol.part1.rar");
 
     verify_archive_matches_dir(dir / "vol.part1.rar", dir / "src");
 
@@ -105,14 +105,14 @@ TEST_CASE("rar5_multivolume_new_style_and_middle_volume_open") {
 
 TEST_CASE("rar5_multivolume_old_style_solid") {
     const auto dir = unrarun::test::rarchive_data_dir() / "volumes";
-    if (!std::filesystem::exists(dir / "vol-solid.rar")) return;
+    if (!std::filesystem::exists(dir / "vol-solid.rar")) SKIP("missing fixture: volumes/vol-solid.rar");
 
     verify_archive_matches_dir(dir / "vol-solid.rar", dir / "src");
 }
 
 TEST_CASE("rar5_sfx_prefix_in_memory_stream") {
     const auto path = unrarun::test::rarchive_data_dir() / "generated" / "many-blocks.rar";
-    if (!std::filesystem::exists(path)) return;
+    if (!std::filesystem::exists(path)) SKIP("missing fixture: generated/many-blocks.rar");
 
     auto raw = unrarun::test::read_file_bytes(path);
     std::vector<std::byte> sfx(4096, std::byte{0x90});
@@ -128,7 +128,7 @@ TEST_CASE("rar5_sfx_prefix_in_memory_stream") {
 
 TEST_CASE("rar4_archive_opens_with_rar4_format") {
     const auto rar4_path = unrarun::test::rarchive_data_dir() / "rar4" / "lz.rar";
-    if (!std::filesystem::exists(rar4_path)) return;
+    if (!std::filesystem::exists(rar4_path)) SKIP("missing fixture: rar4/lz.rar");
 
     auto res = Archive::open(rar4_path);
     CHECK(res.has_value());
@@ -138,7 +138,7 @@ TEST_CASE("rar4_archive_opens_with_rar4_format") {
 
 TEST_CASE("rar5_extract_all_with_unicode_filenames") {
     const auto dir = unrarun::test::rarchive_data_dir() / "volumes";
-    if (!std::filesystem::exists(dir / "vol-solid.rar")) return;
+    if (!std::filesystem::exists(dir / "vol-solid.rar")) SKIP("missing fixture: volumes/vol-solid.rar");
 
     unrarun::test::ScopedTempDir tmp_out("unrarun_test_extract_unicode");
 

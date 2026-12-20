@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 namespace unrarun::detail {
 
@@ -93,6 +94,8 @@ class CryptoBackend {
 public:
     virtual ~CryptoBackend() = default;
 
+    [[nodiscard]] virtual std::string_view name() const noexcept = 0;
+
     [[nodiscard]] virtual std::uint32_t crc32_update(
         std::uint32_t current_crc,
         std::span<const std::uint8_t> data) const noexcept = 0;
@@ -128,6 +131,7 @@ public:
         std::span<std::uint8_t> blocks_inout) const noexcept = 0;
 };
 
+[[nodiscard]] const CryptoBackend& portable_crypto_backend() noexcept;
 [[nodiscard]] const CryptoBackend& default_crypto_backend() noexcept;
 
 } // namespace unrarun::detail

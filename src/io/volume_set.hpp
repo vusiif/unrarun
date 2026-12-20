@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -86,6 +87,19 @@ public:
     /// Appends another volume path lazily discovered on disk (returns its 0-based index).
     [[nodiscard]] std::uint32_t add_volume_path(std::filesystem::path path);
 
+    /// True if backed by disk volume paths (enabling lock-free per-worker file handles).
+    [[nodiscard]] bool is_file_backed() const noexcept { return !paths_.empty(); }
+
+    /// Creates an independent VolumeSet for a worker thread.
+    /// File-backed sets open independent handles per worker (lock-free) capped to `max_open_volumes`;
+    /// single-stream sets share `stream_mutex` with an independent logical read cursor per worker.
+    [[nodiscard]] VolumeSet clone_for_worker(
+        std::shared_ptr<std::mutex> stream_mutex,
+        std::size_t max_open_volumes = kMaxOpenVolumes) const;
+
+    [[nodiscard]] std::size_t max_open_volumes() const noexcept { return max_open_volumes_; }
+    [[nodiscard]] std::size_t open_volume_count() const noexcept { return open_count_; }
+
 private:
     std::shared_ptr<SeekableStream> single_;
     std::vector<std::filesystem::path> paths_;
@@ -93,6 +107,7 @@ private:
     std::vector<std::uint64_t> last_used_;
     std::uint64_t access_seq_ = 0;
     std::size_t open_count_ = 0;
+    std::size_t max_open_volumes_ = kMaxOpenVolumes;
 };
 
 /// Sequential reader over an ordered list of `DataSlice` ranges spanning one or more volumes.

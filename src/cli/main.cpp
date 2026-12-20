@@ -9,6 +9,7 @@
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -45,7 +46,8 @@ void print_usage() {
         << "  --max-ppmd <bytes>  Maximum allowed PPMd arena size (RAR3/4)\n"
         << "  --max-entry <bytes> Maximum allowed unpacked bytes per entry\n"
         << "  --max-total <bytes> Maximum allowed total unpacked bytes\n"
-        << "  -f                  Overwrite existing destination files (x only)\n"
+        << "  -j <N>, --threads <N> Worker threads for t/x (0=auto, 1=default, max 64)\n"
+        << "  -f                    Overwrite existing destination files (x only)\n"
         << "  -h, --help          Show this help message\n"
         << "  --                  Treat remaining arguments as positional paths\n";
 }
@@ -238,12 +240,33 @@ int main(int argc, char* argv[]) {
                 if (arg == "--max-dict") {
                     open_opts.limits.max_dictionary_bytes = val;
                 } else if (arg == "--max-ppmd") {
+                    if (val > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+                        std::cerr << "Error: value out of range for --max-ppmd: " << val_str << "\n";
+                        return EXIT_FAILURE;
+                    }
                     open_opts.limits.max_ppmd_memory_bytes = static_cast<std::size_t>(val);
                 } else if (arg == "--max-entry") {
                     open_opts.limits.max_entry_unpacked_bytes = val;
                 } else {
                     open_opts.limits.max_total_unpacked_bytes = val;
                 }
+            } else if (arg == "-j" || arg == "--threads" || (arg.starts_with("-j") && arg.size() > 2)) {
+                std::string_view val_str;
+                if (arg.starts_with("-j") && arg.size() > 2) {
+                    val_str = arg.substr(2);
+                } else {
+                    if (i + 1 >= args.size()) {
+                        std::cerr << "Error: missing argument for " << arg << "\n";
+                        return EXIT_FAILURE;
+                    }
+                    val_str = args[++i];
+                }
+                std::uint64_t val = 0;
+                if (!parse_u64(val_str, val) || val > 64u) {
+                    std::cerr << "Error: invalid thread count (expected 0..64): " << val_str << "\n";
+                    return EXIT_FAILURE;
+                }
+                extract_opts.threads = static_cast<std::uint32_t>(val);
             } else if (arg == "-f") {
                 extract_opts.overwrite_existing = true;
             } else if (arg.size() > 1 && arg.front() == '-') {

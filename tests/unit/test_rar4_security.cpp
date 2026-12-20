@@ -3,11 +3,13 @@
 
 #include "core/endian.hpp"
 #include "crypto/crc32.hpp"
+#include "crypto/crypto_backend.hpp"
 #include "crypto/rar_legacy_crypto.hpp"
 #include "format/rar4/bit_input.hpp"
 #include "format/rar4/filters.hpp"
 #include "format/rar4/headers.hpp"
 #include "format/rar4/ppmd.hpp"
+#include "format/rar4/rar4_reader.hpp"
 #include "format/rar4/unpack29.hpp"
 
 #include <unrarun/unrarun.hpp>
@@ -153,7 +155,10 @@ std::vector<std::byte> make_legacy_encrypted_stored_rar(
     std::span<const std::uint8_t> plaintext,
     std::span<const std::uint8_t> ciphertext) {
     std::vector<std::uint8_t> arch;
-    arch.insert(arch.end(), kRar4Signature.begin(), kRar4Signature.end());
+    arch.insert(
+        arch.end(),
+        unrarun::detail::rar4::kRar4Signature.begin(),
+        unrarun::detail::rar4::kRar4Signature.end());
 
     // Main header (0x73), 13 bytes
     std::vector<std::uint8_t> main_hdr(13u, 0u);
@@ -331,6 +336,14 @@ TEST_CASE("rar4_filters_reject_custom_vm_and_invalid_params") {
         const auto res2 = apply_rar4_standard_filter(Rar4FilterKind::Rgb, buf, 0u, r_pos);
         CHECK(!res2.has_value());
         CHECK_EQ(res2.error().code, ErrorCode::CorruptData);
+
+        // R-18: regs[0] near UINT32_MAX must not wrap width + 3 on 32-bit platforms.
+        for (const std::uint32_t bad_r0 : {0xFFFFFFFDu, 0xFFFFFFFEu, 0xFFFFFFFFu, static_cast<std::uint32_t>(buf.size() + 4u)}) {
+            const std::array<std::uint32_t, 7> r_ovf = {bad_r0, 0u, 0u, 0u, 0u, 0u, 0u};
+            const auto res3 = apply_rar4_standard_filter(Rar4FilterKind::Rgb, buf, 0u, r_ovf);
+            CHECK(!res3.has_value());
+            CHECK_EQ(res3.error().code, ErrorCode::CorruptData);
+        }
     }
     {
         const std::array<std::uint32_t, 7> r_zero = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -356,8 +369,156 @@ TEST_CASE("rar4_ppmd_memory_limit_enforced_before_alloc") {
     const auto res = model.init(inp, std::size_t{4} << 20u); // 4 MiB limit < 64 MiB requested
     CHECK(!res.has_value());
     CHECK_EQ(res.error().code, ErrorCode::LimitExceeded);
+    CHECK(model.memory_limit_exceeded());
     CHECK(!model.is_initialized());
     CHECK_EQ(model.memory_bytes(), 0u);
+    model.clear();
+    CHECK(!model.memory_limit_exceeded());
+}
+
+TEST_CASE("rar4_ppmd_synthetic_edge_cases") {
+    auto init_bytes = [](PpmdModel& model, std::span<const std::uint8_t> data, std::size_t max_mem) {
+        SpanByteSource src(data);
+        std::vector<std::uint8_t> storage;
+        Rar4BitInput inp(storage, src);
+        return model.init(inp, max_mem);
+    };
+
+    // Uninitialized continuation (reset == 0) must fail with CorruptData.
+    {
+        const std::array<std::uint8_t, 8> data = {0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x00u, 0x00u, 0x00u};
+        PpmdModel model;
+        const auto res = init_bytes(model, data, PpmdModel::kMaxMemoryBytes);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptData);
+        CHECK(!model.is_initialized());
+        CHECK(!model.memory_limit_exceeded());
+    }
+
+    // order < 2 (flags = 0x20 -> order = 1) must fail with CorruptData.
+    {
+        const std::array<std::uint8_t, 8> data = {0x20u, 0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x00u, 0x00u};
+        PpmdModel model;
+        const auto res = init_bytes(model, data, PpmdModel::kMaxMemoryBytes);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptData);
+        CHECK(!model.memory_limit_exceeded());
+    }
+
+    // order == 64 (flags = 0x3F) is the maximum valid order.
+    {
+        const std::array<std::uint8_t, 8> data = {0x3Fu, 0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x00u, 0x00u};
+        PpmdModel model;
+        const auto res = init_bytes(model, data, std::size_t{2} << 20u);
+        CHECK(res.has_value());
+        CHECK(model.is_initialized());
+        CHECK(!model.memory_limit_exceeded());
+    }
+
+    // flags & 0x40 sets a custom escape character byte.
+    {
+        const std::array<std::uint8_t, 9> data = {0x63u, 0x00u, 0x07u, 0x01u, 0x02u, 0x03u, 0x04u, 0x00u, 0x00u};
+        PpmdModel model;
+        const auto res = init_bytes(model, data, std::size_t{2} << 20u);
+        CHECK(res.has_value());
+        CHECK_EQ(*res, std::uint8_t{0x07u});
+        CHECK_EQ(model.escape_char(), std::uint8_t{0x07u});
+        CHECK(model.is_initialized());
+    }
+
+    // code_ == 0xFFFFFFFF must be rejected as CorruptData.
+    {
+        const std::array<std::uint8_t, 8> data = {0x23u, 0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u, 0x00u};
+        PpmdModel model;
+        const auto res = init_bytes(model, data, std::size_t{2} << 20u);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptData);
+        CHECK(!model.memory_limit_exceeded());
+    }
+
+    // 256 MiB boundary (max_mb = 255) rejected cleanly by smaller cap.
+    {
+        const std::array<std::uint8_t, 8> data = {0x23u, 0xFFu, 0x01u, 0x02u, 0x03u, 0x04u, 0x00u, 0x00u};
+        PpmdModel model;
+        const auto res = init_bytes(model, data, std::size_t{128} << 20u);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::LimitExceeded);
+        CHECK(model.memory_limit_exceeded());
+    }
+
+    // Synthetic random fuzz inputs must terminate cleanly without UB or crashes.
+    {
+        std::uint32_t rng = 0xCAFEBABEu;
+        auto next_byte = [&rng]() noexcept -> std::uint8_t {
+            rng = rng * 1664525u + 1013904223u;
+            return static_cast<std::uint8_t>(rng >> 24u);
+        };
+        for (std::size_t trial = 0; trial < 32u; ++trial) {
+            std::vector<std::uint8_t> buf(256u, 0u);
+            buf[0] = static_cast<std::uint8_t>(0x20u | (next_byte() & 0x5Fu)); // reset + optional esc
+            buf[1] = 0x00u; // 1 MiB arena so fuzz stays fast
+            for (std::size_t i = 2u; i < buf.size(); ++i) {
+                buf[i] = next_byte();
+            }
+            SpanByteSource src(buf);
+            std::vector<std::uint8_t> storage;
+            Rar4BitInput inp(storage, src);
+            PpmdModel model;
+            if (auto r = model.init(inp, std::size_t{2} << 20u); r) {
+                for (std::size_t step = 0; step < 512u; ++step) {
+                    if (!model.decode_byte(inp)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("rar4_header_crc16_ext_time_arctime_with_nested_comment") {
+    // R-17: EXT_TIME with mtime (0 extra) and arctime (4-byte DOS time + 1 extra byte) = 7 bytes.
+    const std::uint32_t dos_time =
+        (44u << 25u) | (2u << 21u) | (29u << 16u) | (12u << 11u) | (34u << 5u) | 28u;
+    const std::array<std::uint8_t, 4> name = {'a', '.', 't', 'x'};
+    const std::array<std::uint8_t, 7> ext_time = {
+        0x09u, 0x80u,             // flags: mtime present (0x8000) | arctime present + 1 extra byte (0x0009)
+        0x12u, 0x34u, 0x56u, 0x78u, // arctime base DOS timestamp (4 bytes)
+        0xAAu,                    // arctime 1 extra byte
+    };
+
+    std::vector<std::uint8_t> comment(13u, 0u);
+    comment[2] = kBlockOldComment;
+    write_le16_u8(comment.data() + 3, 0u);
+    write_le16_u8(comment.data() + 5, 13u);
+    stamp_header_crc16(comment);
+
+    const std::size_t crc_end = 32u + name.size() + ext_time.size();
+    std::vector<std::uint8_t> hdr(crc_end + comment.size(), 0u);
+    hdr[2] = kBlockFile;
+    write_le16_u8(hdr.data() + 3, static_cast<std::uint16_t>(kFileFlagExtTime | kFileFlagComment));
+    write_le16_u8(hdr.data() + 5, static_cast<std::uint16_t>(hdr.size()));
+    write_le32_u8(hdr.data() + 7, 16u);
+    write_le32_u8(hdr.data() + 11, 32u);
+    hdr[15] = kHostOsUnix;
+    write_le32_u8(hdr.data() + 16, 0x12345678u);
+    write_le32_u8(hdr.data() + 20, dos_time);
+    hdr[24] = 29u;
+    hdr[25] = 0x30u;
+    write_le16_u8(hdr.data() + 26, static_cast<std::uint16_t>(name.size()));
+    write_le32_u8(hdr.data() + 28, 0x000081A4u);
+    std::memcpy(hdr.data() + 32u, name.data(), name.size());
+    std::memcpy(hdr.data() + 32u + name.size(), ext_time.data(), ext_time.size());
+    std::memcpy(hdr.data() + crc_end, comment.data(), comment.size());
+
+    // Stamp CRC16 only over [2, crc_end), excluding nested legacy comment block.
+    const std::uint32_t crc = crc32_bytes(std::span<const std::uint8_t>(hdr.data() + 2u, crc_end - 2u));
+    write_le16_u8(hdr.data(), static_cast<std::uint16_t>(crc & 0xFFFFu));
+
+    CHECK(verify_block_crc16(hdr));
+
+    // Mutating an arctime byte must invalidate CRC16.
+    hdr[32u + name.size() + 4u] ^= 0x01u;
+    CHECK(!verify_block_crc16(hdr));
 }
 
 TEST_CASE("rar4_decode_limits_and_cancellation") {
@@ -604,7 +765,9 @@ TEST_CASE("rar4_legacy_v15_and_v20_encrypted_end_to_end") {
     }
 }
 
-TEST_CASE("rar4_unpack29_rejects_custom_vm_bytecode") {
+namespace {
+
+std::vector<std::uint8_t> build_custom_vm_lz_stream(bool valid_xor) {
     MsbBitWriter bw;
     bw.write(0u, 1u); // LZ block
     bw.write(0u, 1u); // keep = false
@@ -627,30 +790,453 @@ TEST_CASE("rar4_unpack29_rejects_custom_vm_bytecode") {
     // Emit VM filter symbol 257 (code 0 in single-symbol main_ table)
     bw.write(0u, 1u);
 
-    // read_vm_lz: first = 0x80 (new) | 0x20 (size present) | 0x05 (6 data bytes)
-    bw.write(0xA5u, 8u);
-    // 48-bit VmBits payload: encoded(0), encoded(0), encoded(4), encoded(3), 3 raw bytes
-    bw.write(0u, 2u); bw.write(0u, 4u); // program index = 0 (new)
-    bw.write(0u, 2u); bw.write(0u, 4u); // rel_start = 0
-    bw.write(0u, 2u); bw.write(4u, 4u); // block size = 4
-    bw.write(0u, 2u); bw.write(3u, 4u); // code length = 3
-    bw.write(0xDEu, 8u);
-    bw.write(0xADu, 8u);
-    bw.write(0xBEu, 8u);
+    if (valid_xor) {
+        // 7-byte VmBits payload: 0x06 signals extended 8-bit length (0 + 7 = 7 bytes)
+        bw.write(0xA6u, 8u);
+        bw.write(0x00u, 8u);
+        bw.write(0u, 2u); bw.write(0u, 4u); // program index = 0 (new)
+        bw.write(0u, 2u); bw.write(0u, 4u); // rel_start = 0
+        bw.write(0u, 2u); bw.write(4u, 4u); // block size = 4
+        bw.write(0u, 2u); bw.write(4u, 4u); // code length = 4 (XOR == 0)
+        bw.write(0xDEu, 8u);
+        bw.write(0xADu, 8u);
+        bw.write(0xBEu, 8u);
+        bw.write(0xCDu, 8u);
+    } else {
+        // 6-byte VmBits payload: XOR(0xDE, 0xAD, 0xBE) == 0xCD != 0
+        bw.write(0xA5u, 8u);
+        bw.write(0u, 2u); bw.write(0u, 4u); // program index = 0 (new)
+        bw.write(0u, 2u); bw.write(0u, 4u); // rel_start = 0
+        bw.write(0u, 2u); bw.write(4u, 4u); // block size = 4
+        bw.write(0u, 2u); bw.write(3u, 4u); // code length = 3 (XOR != 0)
+        bw.write(0xDEu, 8u);
+        bw.write(0xADu, 8u);
+        bw.write(0xBEu, 8u);
+    }
+    return bw.finish();
+}
 
-    const auto packed = bw.finish();
-    SpanByteSource src(packed);
+std::vector<std::uint8_t> build_ppmd_block(std::uint8_t flags, std::uint8_t max_mb) {
+    return {flags, max_mb, 0x01u, 0x02u, 0x03u, 0x04u, 0x00u, 0x00u};
+}
+
+void append_rar4_file_block(
+    std::vector<std::uint8_t>& arch,
+    std::uint16_t flags,
+    std::uint8_t unpack_version,
+    std::uint8_t method_byte,
+    std::string_view name,
+    std::uint64_t unpacked_size,
+    std::uint32_t file_crc,
+    std::span<const std::uint8_t> payload,
+    std::span<const std::uint8_t> salt = {}) {
+    std::vector<std::uint8_t> hdr(32u + name.size() + salt.size(), 0u);
+    hdr[2] = kBlockFile;
+    write_le16_u8(hdr.data() + 3, flags);
+    write_le16_u8(hdr.data() + 5, static_cast<std::uint16_t>(hdr.size()));
+    write_le32_u8(hdr.data() + 7, static_cast<std::uint32_t>(payload.size()));
+    write_le32_u8(hdr.data() + 11, static_cast<std::uint32_t>(unpacked_size));
+    hdr[15] = kHostOsUnix;
+    write_le32_u8(hdr.data() + 16, file_crc);
+    write_le32_u8(hdr.data() + 20, 0u);
+    hdr[24] = unpack_version;
+    hdr[25] = method_byte;
+    write_le16_u8(hdr.data() + 26, static_cast<std::uint16_t>(name.size()));
+    write_le32_u8(hdr.data() + 28, (flags & kFileFlagWindowMask) == kFileFlagWindowMask ? 0x000041EDu : 0x000081A4u);
+    std::memcpy(hdr.data() + 32u, name.data(), name.size());
+    if (!salt.empty()) {
+        std::memcpy(hdr.data() + 32u + name.size(), salt.data(), salt.size());
+    }
+    stamp_header_crc16(hdr);
+    arch.insert(arch.end(), hdr.begin(), hdr.end());
+    arch.insert(arch.end(), payload.begin(), payload.end());
+}
+
+std::vector<std::uint8_t> pad_to_16(std::vector<std::uint8_t> data) {
+    const std::size_t rem = data.size() % 16u;
+    if (rem != 0u) {
+        data.resize(data.size() + (16u - rem), 0u);
+    }
+    return data;
+}
+
+struct TestNullSink final : Sink {
+    VoidResult write(std::span<const std::byte>) override { return {}; }
+};
+
+class XorTestCryptoBackend final : public CryptoBackend {
+public:
+    std::string_view name() const noexcept override { return "xor-test"; }
+
+    std::uint32_t crc32_update(
+        std::uint32_t current_crc,
+        std::span<const std::uint8_t> data) const noexcept override {
+        return portable_crypto_backend().crc32_update(current_crc, data);
+    }
+
+    std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) const noexcept override {
+        return portable_crypto_backend().sha1(data);
+    }
+
+    std::array<std::uint8_t, 32> sha256(std::span<const std::uint8_t> data) const noexcept override {
+        return portable_crypto_backend().sha256(data);
+    }
+
+    std::array<std::uint8_t, 32> hmac_sha256(
+        std::span<const std::uint8_t> key,
+        std::span<const std::uint8_t> data) const noexcept override {
+        return portable_crypto_backend().hmac_sha256(key, data);
+    }
+
+    Rar4DerivedKeys derive_rar4_keys(
+        std::span<const std::uint8_t> password_utf8,
+        std::span<const std::uint8_t, 8> salt) const noexcept override {
+        std::vector<std::uint8_t> buf(password_utf8.begin(), password_utf8.end());
+        buf.insert(buf.end(), salt.begin(), salt.end());
+        const auto digest = portable_crypto_backend().sha256(buf);
+        Rar4DerivedKeys out;
+        std::memcpy(out.aes_key.data(), digest.data(), 16u);
+        std::memcpy(out.iv.data(), digest.data() + 16u, 16u);
+        return out;
+    }
+
+    Result<Rar5DerivedKeys> derive_rar5_keys(
+        std::span<const std::uint8_t> password,
+        std::span<const std::uint8_t, 16> salt,
+        std::uint8_t kdf_log,
+        std::uint8_t max_kdf_log) const override {
+        return portable_crypto_backend().derive_rar5_keys(password, salt, kdf_log, max_kdf_log);
+    }
+
+    void aes128_cbc_decrypt_inplace(
+        std::span<const std::uint8_t, 16> key,
+        std::span<std::uint8_t, 16> iv_inout,
+        std::span<std::uint8_t> blocks_inout) const noexcept override {
+        for (std::size_t i = 0; i < blocks_inout.size(); ++i) {
+            blocks_inout[i] ^= static_cast<std::uint8_t>(key[i & 15u] ^ iv_inout[i & 15u]);
+        }
+    }
+
+    void aes256_cbc_decrypt_inplace(
+        std::span<const std::uint8_t, 32> key,
+        std::span<std::uint8_t, 16> iv_inout,
+        std::span<std::uint8_t> blocks_inout) const noexcept override {
+        portable_crypto_backend().aes256_cbc_decrypt_inplace(key, iv_inout, blocks_inout);
+    }
+};
+
+std::vector<std::byte> make_encrypted_v29_rar(
+    const CryptoBackend& crypto,
+    std::string_view password,
+    std::span<const std::uint8_t> raw_payload,
+    std::uint64_t unpacked_size,
+    bool encrypt_headers = false) {
+    const std::array<std::uint8_t, 8> salt = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    const std::span<const std::uint8_t> pw(
+        reinterpret_cast<const std::uint8_t*>(password.data()), password.size());
+
+    auto enc_payload = pad_to_16(std::vector<std::uint8_t>(raw_payload.begin(), raw_payload.end()));
+    {
+        auto keys = crypto.derive_rar4_keys(pw, salt);
+        crypto.aes128_cbc_decrypt_inplace(keys.aes_key, keys.iv, enc_payload);
+    }
+
+    std::vector<std::uint8_t> arch;
+    arch.insert(arch.end(), rar4::kRar4Signature.begin(), rar4::kRar4Signature.end());
+
+    std::vector<std::uint8_t> main_hdr(13u, 0u);
+    main_hdr[2] = kBlockMain;
+    write_le16_u8(main_hdr.data() + 3, encrypt_headers ? kMainFlagPassword : 0u);
+    write_le16_u8(main_hdr.data() + 5, 13u);
+    stamp_header_crc16(main_hdr);
+    arch.insert(arch.end(), main_hdr.begin(), main_hdr.end());
+
+    std::vector<std::uint8_t> file_blk;
+    append_rar4_file_block(
+        file_blk,
+        static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt),
+        29u,
+        0x33u,
+        "f.bin",
+        unpacked_size,
+        0u,
+        enc_payload,
+        salt);
+
+    if (encrypt_headers) {
+        const std::size_t head_size = 32u + 5u + salt.size();
+        auto enc_hdr = pad_to_16(std::vector<std::uint8_t>(file_blk.begin(), file_blk.begin() + static_cast<std::ptrdiff_t>(head_size)));
+        auto keys = crypto.derive_rar4_keys(pw, salt);
+        crypto.aes128_cbc_decrypt_inplace(keys.aes_key, keys.iv, enc_hdr);
+        arch.insert(arch.end(), salt.begin(), salt.end());
+        arch.insert(arch.end(), enc_hdr.begin(), enc_hdr.end());
+        arch.insert(arch.end(), enc_payload.begin(), enc_payload.end());
+
+        std::vector<std::uint8_t> end_hdr(7u, 0u);
+        end_hdr[2] = kBlockEnd;
+        write_le16_u8(end_hdr.data() + 5, 7u);
+        stamp_header_crc16(end_hdr);
+        end_hdr = pad_to_16(std::move(end_hdr));
+        auto ekeys = crypto.derive_rar4_keys(pw, salt);
+        crypto.aes128_cbc_decrypt_inplace(ekeys.aes_key, ekeys.iv, end_hdr);
+        arch.insert(arch.end(), salt.begin(), salt.end());
+        arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+    } else {
+        arch.insert(arch.end(), file_blk.begin(), file_blk.end());
+        std::vector<std::uint8_t> end_hdr(7u, 0u);
+        end_hdr[2] = kBlockEnd;
+        write_le16_u8(end_hdr.data() + 5, 7u);
+        stamp_header_crc16(end_hdr);
+        arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+    }
+
+    std::vector<std::byte> out(arch.size());
+    std::memcpy(out.data(), arch.data(), arch.size());
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("rar4_unpack29_rejects_custom_vm_bytecode") {
     DecodeLimits limits;
-    Unpack29 dec;
-    const auto res = dec.decode(
-        src,
-        4u,
-        false,
-        limits,
-        nullptr,
-        [](std::span<const std::uint8_t>) -> VoidResult { return {}; });
-    CHECK(!res.has_value());
-    CHECK_EQ(res.error().code, ErrorCode::UnsupportedFeature);
+    // Valid XOR == 0 custom bytecode returns UnsupportedFeature.
+    {
+        const auto packed = build_custom_vm_lz_stream(true);
+        SpanByteSource src(packed);
+        Unpack29 dec;
+        const auto res = dec.decode(
+            src,
+            4u,
+            false,
+            limits,
+            nullptr,
+            [](std::span<const std::uint8_t>) -> VoidResult { return {}; });
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::UnsupportedFeature);
+    }
+    // Invalid XOR != 0 bytecode returns CorruptData.
+    {
+        const auto packed = build_custom_vm_lz_stream(false);
+        SpanByteSource src(packed);
+        Unpack29 dec;
+        const auto res = dec.decode(
+            src,
+            4u,
+            false,
+            limits,
+            nullptr,
+            [](std::span<const std::uint8_t>) -> VoidResult { return {}; });
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::CorruptData);
+    }
+}
+
+TEST_CASE("rar4_encrypted_error_mapping_preserves_unsupported_and_limits") {
+    XorTestCryptoBackend crypto;
+    const std::string_view pw = "secret";
+    const auto vm_valid_xor = build_custom_vm_lz_stream(true);
+    const auto vm_bad_xor = build_custom_vm_lz_stream(false);
+
+    // Custom RarVM bytecode (XOR == 0) with valid key returns UnsupportedFeature (not WrongPassword).
+    {
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, vm_valid_xor, 4u);
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::UnsupportedFeature);
+    }
+
+    // Wrong password still maps to WrongPassword.
+    {
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, vm_valid_xor, 4u);
+        OpenOptions opts;
+        opts.password = "wrong";
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::WrongPassword);
+    }
+
+    // Invalid bytecode XOR checksum with encrypted entry maps CorruptData -> WrongPassword.
+    {
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, vm_bad_xor, 4u);
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::WrongPassword);
+    }
+
+    // Explicit max_filter_block_bytes cap returns LimitExceeded (never WrongPassword).
+    {
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, vm_valid_xor, 4u);
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        opts.limits.max_filter_block_bytes = 2u;
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::LimitExceeded);
+    }
+
+    // Explicit low max_ppmd_memory_bytes returns LimitExceeded (never WrongPassword).
+    {
+        const auto ppmd_2mb = build_ppmd_block(0xA3u, 1u); // PPMd + reset, order=4, 2 MiB
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, ppmd_2mb, 4u);
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        opts.limits.max_ppmd_memory_bytes = 64u * 1024u;
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::LimitExceeded);
+    }
+
+    // Encrypted headers (-hp): PPMd memory limit returns LimitExceeded (never WrongPassword).
+    {
+        const auto ppmd_129mb = build_ppmd_block(0xA3u, 128u); // PPMd + reset, order=4, 129 MiB
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, ppmd_129mb, 4u, true);
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        opts.limits.max_ppmd_memory_bytes = std::size_t{128} << 20u;
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::LimitExceeded);
+    }
+
+    // Non-hp encrypted entry hitting default 128 MiB PPMd cap still maps to WrongPassword.
+    {
+        const auto ppmd_129mb = build_ppmd_block(0xA3u, 128u); // PPMd + reset, order=4, 129 MiB
+        const auto bytes = make_encrypted_v29_rar(crypto, pw, ppmd_129mb, 4u, false);
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::WrongPassword);
+    }
+}
+
+TEST_CASE("rar4_solid_chain_survives_intervening_non_solid_directory") {
+    // Entry 0: a.bin (Unpack29 LZ, solid=false) -> "ABCA", ends block with new_block=true.
+    std::vector<std::uint8_t> packed_a;
+    {
+        MsbBitWriter bw;
+        bw.write(0u, 1u); // LZ block
+        bw.write(0u, 1u); // keep = false
+        // ll[20]: ll[2] = 1, ll[19] = 1
+        bw.write(0u, 4u);
+        bw.write(0u, 4u);
+        bw.write(1u, 4u);
+        bw.write(15u, 4u);
+        bw.write(14u, 4u); // skip 16 zeros (3..18)
+        bw.write(1u, 4u);
+        // main_[65]='A', [66]='B', [67]='C', [256]=EOB -> length 2 each
+        bw.write(1u, 1u); bw.write(54u, 7u);  // 65 zeros (0..64)
+        bw.write(0u, 1u);                     // 'A' (65) -> 00
+        bw.write(0u, 1u);                     // 'B' (66) -> 01
+        bw.write(0u, 1u);                     // 'C' (67) -> 10
+        bw.write(1u, 1u); bw.write(117u, 7u); // 128 zeros (68..195)
+        bw.write(1u, 1u); bw.write(49u, 7u);  // 60 zeros (196..255)
+        bw.write(0u, 1u);                     // EOB (256) -> 11
+        bw.write(1u, 1u); bw.write(117u, 7u); // 128 zeros (257..384)
+        bw.write(1u, 1u); bw.write(8u, 7u);   // 19 zeros (385..403)
+        // Emit "ABCA" then EOB (11) + new_block=true (1)
+        bw.write(0u, 2u); // 'A'
+        bw.write(1u, 2u); // 'B'
+        bw.write(2u, 2u); // 'C'
+        bw.write(0u, 2u); // 'A'
+        bw.write(3u, 2u); // EOB (256)
+        bw.write(1u, 1u); // start new block next entry
+        packed_a = bw.finish();
+    }
+
+    // Entry 2: b.bin (Unpack29 LZ, solid=true) -> copies "ABCA" from Entry 0 via dist=4, len=2 twice.
+    std::vector<std::uint8_t> packed_b;
+    {
+        MsbBitWriter bw;
+        bw.write(0u, 1u); // LZ block
+        bw.write(0u, 1u); // keep = false
+        // ll[20]: ll[1] = 1, ll[19] = 1
+        bw.write(0u, 4u);
+        bw.write(1u, 4u);
+        bw.write(15u, 4u);
+        bw.write(15u, 4u); // skip 17 zeros (2..18)
+        bw.write(1u, 4u);
+        // main_[263] = 1 (short match: dist = 1 + bits(2), len = 2)
+        bw.write(1u, 1u); bw.write(117u, 7u); // 128 zeros (0..127)
+        bw.write(1u, 1u); bw.write(113u, 7u); // 124 zeros (128..251)
+        bw.write(1u, 1u); bw.write(0u, 7u);   // 11 zeros (252..262)
+        bw.write(0u, 1u);                     // sym 263 -> 0
+        bw.write(1u, 1u); bw.write(117u, 7u); // 128 zeros (264..391)
+        bw.write(1u, 1u); bw.write(1u, 7u);   // 12 zeros (392..403)
+        // Two matches at dist=4 (1 + 3), len=2 -> "AB" + "CA"
+        bw.write(0u, 1u); bw.write(3u, 2u);
+        bw.write(0u, 1u); bw.write(3u, 2u);
+        packed_b = bw.finish();
+    }
+
+    const std::array<std::uint8_t, 4> expected = {'A', 'B', 'C', 'A'};
+    const std::uint32_t expected_crc = crc32_bytes(expected);
+
+    std::vector<std::uint8_t> arch;
+    arch.insert(arch.end(), rar4::kRar4Signature.begin(), rar4::kRar4Signature.end());
+    std::vector<std::uint8_t> main_hdr(13u, 0u);
+    main_hdr[2] = kBlockMain;
+    write_le16_u8(main_hdr.data() + 3, kMainFlagSolid);
+    write_le16_u8(main_hdr.data() + 5, 13u);
+    stamp_header_crc16(main_hdr);
+    arch.insert(arch.end(), main_hdr.begin(), main_hdr.end());
+
+    append_rar4_file_block(arch, 0u, 29u, 0x33u, "a.bin", 4u, expected_crc, packed_a);
+    append_rar4_file_block(arch, kFileFlagWindowMask, 29u, 0x30u, "mid", 0u, 0u, {});
+    append_rar4_file_block(arch, kFileFlagSolid, 29u, 0x33u, "b.bin", 4u, expected_crc, packed_b);
+
+    std::vector<std::uint8_t> end_hdr(7u, 0u);
+    end_hdr[2] = kBlockEnd;
+    write_le16_u8(end_hdr.data() + 5, 7u);
+    stamp_header_crc16(end_hdr);
+    arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+
+    std::vector<std::byte> bytes(arch.size());
+    std::memcpy(bytes.data(), arch.data(), arch.size());
+    auto arch_res = Archive::open(std::make_shared<MemoryStream>(bytes));
+    CHECK(arch_res.has_value());
+    CHECK_EQ(arch_res->entries().size(), 3u);
+
+    // read_entry(2) exercises solid_chain_start().
+    const auto b_data = arch_res->read_entry(2u);
+    CHECK(b_data.has_value());
+    CHECK_EQ(b_data->size(), 4u);
+    CHECK(std::equal(expected.begin(), expected.end(), reinterpret_cast<const std::uint8_t*>(b_data->data())));
+
+    // test_all(threads=1) exercises extract_stream().
+    ExtractOptions ex1;
+    ex1.threads = 1u;
+    CHECK(arch_res->test_all(ex1).has_value());
+
+    // test_all(threads=4) exercises extract_parallel().
+    ExtractOptions ex4;
+    ex4.threads = 4u;
+    CHECK(arch_res->test_all(ex4).has_value());
 }
 
 UNRARUN_TEST_MAIN()

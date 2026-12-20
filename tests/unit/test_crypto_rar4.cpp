@@ -295,6 +295,56 @@ TEST_CASE("rar15_and_rar20_legacy_cipher_vectors") {
         CHECK_EQ(buf.size(), want_pt.size());
         CHECK(std::equal(buf.begin(), buf.end(), as_u8(want_pt).begin()));
 
+        // Empty input is a no-op that preserves decryptor state.
+        {
+            Rar20Decryptor dec_empty(as_u8("password"));
+            const auto empty_res = dec_empty.decrypt_inplace({});
+            CHECK(empty_res.has_value());
+            auto buf_after_empty = from_hex(
+                "b714545a558bcaf7bc1838171d9e31ab"
+                "814072fe027676654aa53f4bb30cad07");
+            CHECK(dec_empty.decrypt_inplace(buf_after_empty).has_value());
+            CHECK(std::equal(buf_after_empty.begin(), buf_after_empty.end(), as_u8(want_pt).begin()));
+        }
+
+        // Multi-block (4 blocks = 64 bytes): single call matches split calls and decrypt_block().
+        {
+            std::vector<std::uint8_t> ct_multi(64u);
+            for (std::size_t i = 0u; i < ct_multi.size(); ++i) {
+                ct_multi[i] = static_cast<std::uint8_t>((i * 41u + 7u) & 0xFFu);
+            }
+            auto pt_single = ct_multi;
+            Rar20Decryptor dec_single(as_u8("password"));
+            CHECK(dec_single.decrypt_inplace(pt_single).has_value());
+
+            auto pt_split = ct_multi;
+            Rar20Decryptor dec_split(as_u8("password"));
+            CHECK(dec_split.decrypt_inplace(std::span<std::uint8_t>(pt_split.data(), 16u)).has_value());
+            CHECK(dec_split.decrypt_inplace(std::span<std::uint8_t>(pt_split.data() + 16u, 32u)).has_value());
+            CHECK(dec_split.decrypt_inplace(std::span<std::uint8_t>(pt_split.data() + 48u, 16u)).has_value());
+            CHECK(pt_split == pt_single);
+
+            auto pt_blk = ct_multi;
+            Rar20Decryptor dec_blk(as_u8("password"));
+            for (std::size_t off = 0u; off < pt_blk.size(); off += Rar20Decryptor::kBlockBytes) {
+                dec_blk.decrypt_block(
+                    std::span<std::uint8_t, Rar20Decryptor::kBlockBytes>(pt_blk.data() + off, Rar20Decryptor::kBlockBytes));
+            }
+            CHECK(pt_blk == pt_single);
+            CHECK(pt_single != ct_multi);
+        }
+
+        // Wrong key succeeds structurally but does not recover known plaintext.
+        {
+            auto wrong_buf = from_hex(
+                "b714545a558bcaf7bc1838171d9e31ab"
+                "814072fe027676654aa53f4bb30cad07");
+            Rar20Decryptor dec_wrong(as_u8("Password"));
+            CHECK(dec_wrong.decrypt_inplace(wrong_buf).has_value());
+            CHECK(!std::equal(wrong_buf.begin(), wrong_buf.end(), as_u8(want_pt).begin()));
+            CHECK(!std::equal(wrong_buf.begin(), wrong_buf.begin() + 16, as_u8(want_pt).begin()));
+        }
+
         // Unaligned tail must fail with CorruptData without mutating the buffer.
         std::vector<std::uint8_t> partial(17, 0x42u);
         const auto partial_orig = partial;

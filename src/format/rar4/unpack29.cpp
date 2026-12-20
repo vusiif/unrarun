@@ -133,6 +133,7 @@ void Unpack29::reset() noexcept {
     pending_.clear();
     file_start_ = 0u;
     tmp_.clear();
+    last_error_was_ppmd_memory_limit_ = false;
     win_.reset();
 }
 
@@ -192,6 +193,7 @@ VoidResult Unpack29::decode(
     const DecodeLimits& limits,
     const std::atomic<bool>* cancel_flag,
     const std::function<VoidResult(std::span<const std::uint8_t>)>& emit) {
+    last_error_was_ppmd_memory_limit_ = false;
     if (is_cancelled(cancel_flag)) {
         return std::unexpected(make_error(ErrorCode::Cancelled, "RAR4 decode cancelled"));
     }
@@ -316,6 +318,8 @@ VoidResult Unpack29::read_tables(Rar4BitInput& inp, const DecodeLimits& limits) 
         ppm_ = true;
         auto esc_r = ppmd_.init(inp, limits.max_ppmd_memory_bytes);
         if (!esc_r) {
+            last_error_was_ppmd_memory_limit_ =
+                esc_r.error().code == ErrorCode::LimitExceeded && ppmd_.memory_limit_exceeded();
             return std::unexpected(esc_r.error());
         }
         esc_ = *esc_r;
@@ -824,6 +828,9 @@ VoidResult Unpack29::parse_vm(
         }
         const auto kind = identify_rar4_standard_filter(code);
         if (!kind) {
+            if (!validate_rar4_filter_xor(code)) {
+                return std::unexpected(corrupt("invalid RAR4 filter bytecode checksum"));
+            }
             return std::unexpected(make_error(
                 ErrorCode::UnsupportedFeature,
                 "custom RarVM bytecode filters are intentionally unsupported"));

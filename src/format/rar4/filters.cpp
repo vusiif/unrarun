@@ -91,7 +91,7 @@ std::vector<std::uint8_t> filter_rgb(
         std::uint8_t prev = 0u;
         for (std::size_t i = ch; i < len; i += 3u) {
             std::uint8_t pred = prev;
-            if (i >= width + 3u) {
+            if (i >= 3u && i - 3u >= width) {
                 const std::uint8_t up = out[i - width];
                 const std::uint8_t ul = out[i - width - 3u];
                 const std::int32_t p = static_cast<std::int32_t>(prev) +
@@ -212,16 +212,20 @@ std::vector<std::uint8_t> filter_audio(std::span<const std::uint8_t> data, std::
 
 } // namespace
 
-std::optional<Rar4FilterKind> identify_rar4_standard_filter(
-    std::span<const std::uint8_t> code) noexcept {
+bool validate_rar4_filter_xor(std::span<const std::uint8_t> code) noexcept {
     if (code.empty()) {
-        return std::nullopt;
+        return false;
     }
     std::uint8_t x = 0u;
     for (std::uint8_t b : code) {
         x ^= b;
     }
-    if (x != 0u) {
+    return x == 0u;
+}
+
+std::optional<Rar4FilterKind> identify_rar4_standard_filter(
+    std::span<const std::uint8_t> code) noexcept {
+    if (!validate_rar4_filter_xor(code)) {
         return std::nullopt;
     }
     const std::uint32_t crc = crc32_bytes(code);
@@ -286,7 +290,8 @@ VoidResult apply_rar4_standard_filter(
         return {};
     }
     case Rar4FilterKind::Rgb: {
-        if (regs[0] < 3u || regs[1] > 2u) {
+        if (regs[0] < 3u || regs[1] > 2u ||
+            static_cast<std::size_t>(regs[0] - 3u) > data.size()) {
             return std::unexpected(make_error(ErrorCode::CorruptData, "invalid RAR4 RGB filter parameters"));
         }
         const std::size_t width = static_cast<std::size_t>(regs[0] - 3u);

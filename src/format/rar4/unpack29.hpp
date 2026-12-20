@@ -31,6 +31,10 @@ public:
 
     void reset() noexcept;
 
+    [[nodiscard]] bool last_error_was_ppmd_memory_limit() const noexcept {
+        return last_error_was_ppmd_memory_limit_;
+    }
+
     [[nodiscard]] VoidResult decode(
         Rar4ByteSource& src,
         std::uint64_t unpacked_size,
@@ -127,6 +131,7 @@ private:
     std::vector<PendingFilter> pending_;
     std::uint64_t file_start_ = 0u;
     std::vector<std::uint8_t> tmp_;
+    bool last_error_was_ppmd_memory_limit_ = false;
 };
 
 } // namespace unrarun::detail::rar4

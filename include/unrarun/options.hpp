@@ -51,6 +51,10 @@ struct ExtractOptions {
     bool verify_checksum = true;
     bool overwrite_existing = false;
     bool preserve_mtime = true;
+    /// Worker thread count for batch operations (`test_all`, `extract_all`) on non-solid
+    /// archives and multi-solid-block archives.
+    /// `1` = deterministic single-threaded (default); `0` = auto-detect hardware concurrency.
+    std::uint32_t threads = 1;
     const std::atomic<bool>* cancel_flag = nullptr;
 };
 

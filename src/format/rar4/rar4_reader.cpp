@@ -12,8 +12,11 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace unrarun::detail {
@@ -26,6 +29,41 @@ constexpr std::size_t kStoreChunkSize = std::size_t{64} << 10;
 [[nodiscard]] bool is_cancelled(const std::atomic<bool>* flag) noexcept {
     return flag != nullptr && flag->load(std::memory_order_relaxed);
 }
+
+struct SolidChainTask {
+    std::size_t start = 0;
+    std::size_t end = 0;
+};
+
+struct LeaseGuard {
+    std::optional<ParallelSinkLease> lease;
+    bool committed = false;
+
+    LeaseGuard() = default;
+    LeaseGuard(const LeaseGuard&) = delete;
+    LeaseGuard& operator=(const LeaseGuard&) = delete;
+
+    ~LeaseGuard() noexcept {
+        if (lease.has_value() && !committed && lease->abort) {
+            try {
+                lease->abort();
+            } catch (...) {
+            }
+        }
+    }
+};
+
+struct ThreadPoolGuard {
+    std::vector<std::thread>& threads;
+
+    ~ThreadPoolGuard() noexcept {
+        for (auto& t : threads) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+};
 
 [[nodiscard]] std::uint16_t read_u16_le(const std::uint8_t* p) noexcept {
     return static_cast<std::uint16_t>(
@@ -301,28 +339,28 @@ private:
     std::size_t len_ = 0;
 };
 
+[[nodiscard]] bool is_non_content_entry(const EntryInfo& e) noexcept {
+    return e.is_directory || e.is_link;
+}
+
 [[nodiscard]] Error map_encrypted_decode_error(
     bool encrypted,
+    bool has_encrypted_headers,
     Error err,
-    bool output_limit_hit,
+    bool ppmd_mem_limit_hit,
     const DecodeLimits& limits) {
     if (!encrypted) {
         return err;
     }
     if (err.code == ErrorCode::CorruptData ||
-        err.code == ErrorCode::ChecksumMismatch ||
-        err.code == ErrorCode::UnsupportedFeature) {
+        err.code == ErrorCode::ChecksumMismatch) {
         return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
     }
-    if (err.code == ErrorCode::LimitExceeded && !output_limit_hit) {
-        const bool is_dict_limit = err.message.find("dictionary") != std::string::npos;
-        const bool default_internal_caps =
-            limits.max_ppmd_memory_bytes >= (std::size_t{128} << 20) &&
-            limits.max_filter_block_bytes >= (std::uint32_t{1} << 20) &&
-            limits.max_queued_filters >= 1024u;
-        if (!is_dict_limit && default_internal_caps) {
-            return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
-        }
+    if (err.code == ErrorCode::LimitExceeded &&
+        !has_encrypted_headers &&
+        ppmd_mem_limit_hit &&
+        limits.max_ppmd_memory_bytes >= (std::size_t{128} << 20)) {
+        return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
     }
     return err;
 }
@@ -368,7 +406,11 @@ Rar4Reader::Rar4Reader(VolumeSet volumes, const OpenOptions& options, const Cryp
     : volumes_(std::move(volumes)),
       options_(options),
       crypto_(&crypto),
-      kdf_cache_(crypto) {}
+      kdf_cache_(crypto) {
+    if (!volumes_.is_file_backed()) {
+        stream_mutex_ = std::make_shared<std::mutex>();
+    }
+}
 
 Result<std::unique_ptr<Rar4Reader>> Rar4Reader::open_stream(
     std::shared_ptr<SeekableStream> stream,
@@ -384,6 +426,7 @@ Result<std::unique_ptr<Rar4Reader>> Rar4Reader::open_stream(
         return std::unexpected(more.error());
     }
     reader->chain_stored_members();
+    reader->options_.cancel_flag = nullptr;
     return reader;
 }
 
@@ -531,6 +574,7 @@ Result<std::unique_ptr<Rar4Reader>> Rar4Reader::open_file(
     }
 
     reader->chain_stored_members();
+    reader->options_.cancel_flag = nullptr;
     return reader;
 }
 
@@ -921,7 +965,10 @@ bool Rar4Reader::needs_password() const noexcept {
     });
 }
 
-VoidResult Rar4Reader::verify_password() const {
+VoidResult Rar4Reader::verify_password(const std::atomic<bool>* cancel_flag) const {
+    if (is_cancelled(cancel_flag)) {
+        return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+    }
     if (!needs_password()) {
         return {};
     }
@@ -936,7 +983,7 @@ VoidResult Rar4Reader::verify_password() const {
     std::uint64_t best_size = std::numeric_limits<std::uint64_t>::max();
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const EntryInfo& e = entries_[i];
-        if (e.is_directory || e.is_link || !e.is_encrypted || e.split_before || e.split_after) {
+        if (is_non_content_entry(e) || !e.is_encrypted || e.split_before || e.split_after) {
             continue;
         }
         if (e.unpacked_size == 0u && e.packed_size == 0u) {
@@ -965,15 +1012,21 @@ VoidResult Rar4Reader::verify_password() const {
 
     ExtractOptions probe_opts;
     probe_opts.verify_checksum = true;
-    probe_opts.cancel_flag = options_.cancel_flag;
+    probe_opts.cancel_flag = cancel_flag;
 
+    VolumeSet probe_vols = volumes_.clone_for_worker(stream_mutex_, 1u);
     DecoderBundle decoders;
     const std::size_t start = solid_chain_start(probe);
     for (std::size_t i = start; i <= probe; ++i) {
-        if (entries_[i].is_directory || entries_[i].is_link) {
+        if (is_cancelled(cancel_flag)) {
+            return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+        }
+        if (is_non_content_entry(entries_[i])) {
             continue;
         }
-        if (auto r = decode_single_member(i, decoders, nullptr, probe_opts, nullptr); !r) {
+        if (auto r = decode_single_member(
+                probe_vols, i, decoders, nullptr, probe_opts, DecodedBudget{}, cancel_flag);
+            !r) {
             return r;
         }
     }
@@ -982,23 +1035,58 @@ VoidResult Rar4Reader::verify_password() const {
 
 std::size_t Rar4Reader::solid_chain_start(std::size_t index) const noexcept {
     std::size_t start = index;
-    while (start > 0u && entries_[start].is_solid) {
-        --start;
+    while (start > 0u) {
+        if (is_non_content_entry(entries_[start]) || !entries_[start].is_solid) {
+            break;
+        }
+        std::size_t prev = start - 1u;
+        while (prev > 0u && is_non_content_entry(entries_[prev])) {
+            --prev;
+        }
+        if (is_non_content_entry(entries_[prev])) {
+            break;
+        }
+        start = prev;
     }
     return start;
 }
 
+std::size_t Rar4Reader::solid_chain_end(std::size_t chain_start) const noexcept {
+    const std::size_t n = entries_.size();
+    std::size_t end = chain_start + 1u;
+    if (is_non_content_entry(entries_[chain_start])) {
+        return end;
+    }
+    while (end < n) {
+        std::size_t next_file = end;
+        while (next_file < n && is_non_content_entry(entries_[next_file])) {
+            ++next_file;
+        }
+        if (next_file < n && entries_[next_file].is_solid) {
+            end = next_file + 1u;
+            continue;
+        }
+        break;
+    }
+    return end;
+}
+
 VoidResult Rar4Reader::decode_single_member(
+    VolumeSet& volumes,
     std::size_t index,
     DecoderBundle& decoders,
     Sink* sink,
     const ExtractOptions& options,
-    std::uint64_t* total_decoded_budget) const {
+    const DecodedBudget& budget,
+    const std::atomic<bool>* external_cancel) const {
     const EntryInfo& entry = entries_[index];
     const EntryMeta& meta = meta_[index];
 
     if (entry.is_directory || entry.is_link) {
         return {};
+    }
+    if (is_cancelled(external_cancel) || is_cancelled(options.cancel_flag)) {
+        return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
     }
     if (options_.limits.max_entry_unpacked_bytes > 0u &&
         entry.unpacked_size > options_.limits.max_entry_unpacked_bytes) {
@@ -1010,6 +1098,11 @@ VoidResult Rar4Reader::decode_single_member(
         return std::unexpected(make_error(
             ErrorCode::MissingVolume,
             "RAR4 archive entry is incomplete (missing volume)"));
+    }
+    if (entry.is_encrypted && (!options_.password.has_value() || options_.password->empty())) {
+        return std::unexpected(make_error(
+            ErrorCode::PasswordRequired,
+            "password required to decrypt RAR4 entry"));
     }
     if (entry.method == 0u && entry.unpacked_size == 0u) {
         return {};
@@ -1036,9 +1129,9 @@ VoidResult Rar4Reader::decode_single_member(
             options_.password->size());
 
         if (meta.unpack_version <= 15u) {
-            source = std::make_unique<Rar15ByteSource>(SliceReader(volumes_, raw_slices), pw_bytes);
+            source = std::make_unique<Rar15ByteSource>(SliceReader(volumes, raw_slices), pw_bytes);
         } else if (meta.unpack_version == 20u || meta.unpack_version == 26u) {
-            source = std::make_unique<Rar20ByteSource>(SliceReader(volumes_, raw_slices), pw_bytes);
+            source = std::make_unique<Rar20ByteSource>(SliceReader(volumes, raw_slices), pw_bytes);
         } else if (meta.unpack_version >= 29u) {
             if (meta.slices.empty()) {
                 return std::unexpected(make_error(
@@ -1067,11 +1160,14 @@ VoidResult Rar4Reader::decode_single_member(
                     return std::unexpected(keys_res.error());
                 }
                 source = std::make_unique<Aes128SingleSaltSource>(
-                    SliceReader(volumes_, raw_slices), *crypto_, *keys_res);
+                    SliceReader(volumes, raw_slices), *crypto_, *keys_res);
             } else {
                 std::vector<Rar4DerivedKeys> slice_keys;
                 slice_keys.reserve(meta.slices.size());
                 for (const auto& sm : meta.slices) {
+                    if (is_cancelled(external_cancel) || is_cancelled(options.cancel_flag)) {
+                        return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                    }
                     auto keys_res = resolve_keys(*sm.salt);
                     if (!keys_res) {
                         return std::unexpected(keys_res.error());
@@ -1079,7 +1175,7 @@ VoidResult Rar4Reader::decode_single_member(
                     slice_keys.push_back(*keys_res);
                 }
                 source = std::make_unique<Aes128MultiSaltSource>(
-                    volumes_, std::move(raw_slices), std::move(slice_keys), *crypto_);
+                    volumes, std::move(raw_slices), std::move(slice_keys), *crypto_);
             }
         } else {
             return std::unexpected(make_error(
@@ -1087,24 +1183,20 @@ VoidResult Rar4Reader::decode_single_member(
                 "unsupported RAR4 encryption version"));
         }
     } else {
-        source = std::make_unique<PlainRar4Source>(SliceReader(volumes_, raw_slices));
+        source = std::make_unique<PlainRar4Source>(SliceReader(volumes, raw_slices));
     }
 
     std::uint32_t crc = 0u;
     const bool check_crc = options.verify_checksum && entry.crc32.has_value();
-    bool output_limit_hit = false;
 
     auto on_output = [&](std::span<const std::uint8_t> chunk) -> VoidResult {
-        if (total_decoded_budget != nullptr && options_.limits.max_total_unpacked_bytes > 0u) {
-            const std::uint64_t limit = options_.limits.max_total_unpacked_bytes;
-            const auto n = static_cast<std::uint64_t>(chunk.size());
-            if (n > limit || *total_decoded_budget > limit - n) {
-                output_limit_hit = true;
-                return std::unexpected(make_error(
-                    ErrorCode::LimitExceeded,
-                    "total decoded bytes exceed DecodeLimits::max_total_unpacked_bytes"));
-            }
-            *total_decoded_budget += n;
+        if (is_cancelled(external_cancel)) {
+            return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+        }
+        if (!budget.reserve(static_cast<std::uint64_t>(chunk.size()))) {
+            return std::unexpected(make_error(
+                ErrorCode::LimitExceeded,
+                "total decoded bytes exceed DecodeLimits::max_total_unpacked_bytes"));
         }
         if (check_crc && !chunk.empty()) {
             crc = crypto_->crc32_update(crc, chunk);
@@ -1118,6 +1210,7 @@ VoidResult Rar4Reader::decode_single_member(
     };
 
     VoidResult dec_res;
+    bool ppmd_mem_limit_hit = false;
     if (entry.method == 0u) {
         dec_res = copy_stored(*source, entry.unpacked_size, options, on_output);
     } else if (meta.unpack_version == 15u) {
@@ -1129,6 +1222,9 @@ VoidResult Rar4Reader::decode_single_member(
     } else if (meta.unpack_version == 29u || meta.unpack_version == 36u) {
         dec_res = decoders.u29.decode(
             *source, entry.unpacked_size, entry.is_solid, options_.limits, options.cancel_flag, on_output);
+        if (!dec_res) {
+            ppmd_mem_limit_hit = decoders.u29.last_error_was_ppmd_memory_limit();
+        }
     } else {
         return std::unexpected(make_error(
             ErrorCode::UnsupportedFeature,
@@ -1137,12 +1233,17 @@ VoidResult Rar4Reader::decode_single_member(
 
     if (!dec_res) {
         return std::unexpected(map_encrypted_decode_error(
-            entry.is_encrypted, std::move(dec_res.error()), output_limit_hit, options_.limits));
+            entry.is_encrypted,
+            has_encrypted_headers_,
+            std::move(dec_res.error()),
+            ppmd_mem_limit_hit,
+            options_.limits));
     }
 
     if (check_crc && crc != *entry.crc32) {
         return std::unexpected(map_encrypted_decode_error(
             entry.is_encrypted,
+            has_encrypted_headers_,
             make_error(ErrorCode::ChecksumMismatch, "RAR4 CRC32 mismatch for entry: " + entry.name),
             false,
             options_.limits));
@@ -1162,7 +1263,7 @@ VoidResult Rar4Reader::extract_entry(
     }
 
     std::uint64_t total_decoded = 0u;
-    std::uint64_t* budget = options_.limits.max_total_unpacked_bytes > 0u ? &total_decoded : nullptr;
+    const DecodedBudget budget{&total_decoded, nullptr, options_.limits.max_total_unpacked_bytes};
 
     DecoderBundle decoders;
     const std::size_t start = solid_chain_start(index);
@@ -1174,7 +1275,7 @@ VoidResult Rar4Reader::extract_entry(
             continue;
         }
         Sink* target = (i == index) ? &sink : nullptr;
-        if (auto r = decode_single_member(i, decoders, target, options, budget); !r) {
+        if (auto r = decode_single_member(volumes_, i, decoders, target, options, budget); !r) {
             return r;
         }
     }
@@ -1188,15 +1289,12 @@ VoidResult Rar4Reader::extract_stream(
     const std::size_t n = entries_.size();
     DecoderBundle decoders;
     std::uint64_t total_decoded = 0u;
-    std::uint64_t* budget = options_.limits.max_total_unpacked_bytes > 0u ? &total_decoded : nullptr;
+    const DecodedBudget budget{&total_decoded, nullptr, options_.limits.max_total_unpacked_bytes};
 
     std::size_t i = 0u;
     while (i < n) {
         const std::size_t chain_start = i;
-        std::size_t chain_end = i + 1u;
-        while (chain_end < n && entries_[chain_end].is_solid) {
-            ++chain_end;
-        }
+        const std::size_t chain_end = solid_chain_end(chain_start);
 
         for (std::size_t j = chain_start; j < chain_end; ++j) {
             if (is_cancelled(options.cancel_flag)) {
@@ -1225,7 +1323,7 @@ VoidResult Rar4Reader::extract_stream(
                 continue;
             }
 
-            if (auto r = decode_single_member(j, decoders, sink, options, budget); !r) {
+            if (auto r = decode_single_member(volumes_, j, decoders, sink, options, budget); !r) {
                 return r;
             }
             if (sink != nullptr && on_end) {
@@ -1235,6 +1333,215 @@ VoidResult Rar4Reader::extract_stream(
             }
         }
         i = chain_end;
+    }
+    return {};
+}
+
+VoidResult Rar4Reader::extract_parallel(
+    const ParallelBeginCallback& on_begin,
+    const ExtractOptions& options) {
+    const std::atomic<bool>* external_cancel = options.cancel_flag;
+    if (is_cancelled(external_cancel)) {
+        return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+    }
+
+    const std::size_t n = entries_.size();
+    std::vector<SolidChainTask> tasks;
+    std::size_t i = 0u;
+    while (i < n) {
+        const std::size_t chain_start = i;
+        const std::size_t chain_end = solid_chain_end(chain_start);
+        bool has_file = false;
+        for (std::size_t j = chain_start; j < chain_end; ++j) {
+            if (!entries_[j].is_directory && !entries_[j].is_link) {
+                has_file = true;
+                break;
+            }
+        }
+        if (has_file) {
+            tasks.push_back(SolidChainTask{chain_start, chain_end});
+        }
+        i = chain_end;
+    }
+
+    if (tasks.empty()) {
+        return {};
+    }
+
+    const std::uint32_t workers = resolve_worker_threads(options.threads);
+    const std::uint64_t max_total = options_.limits.max_total_unpacked_bytes;
+
+    // Pre-warm KDF cache & reject bad passwords before spawning workers (avoids KDF thundering herd
+    // and prevents 0-byte encrypted files from committing before another thread detects WrongPassword).
+    if (workers > 1u && tasks.size() > 1u && needs_password()) {
+        if (auto pv = verify_password(external_cancel); !pv) {
+            return pv;
+        }
+    }
+
+    std::atomic<bool> stop_flag{false};
+    std::mutex err_mu;
+    std::optional<Error> first_error;
+
+    auto check_cancel = [&]() noexcept -> bool {
+        if (is_cancelled(external_cancel)) {
+            stop_flag.store(true, std::memory_order_relaxed);
+            return true;
+        }
+        return stop_flag.load(std::memory_order_relaxed);
+    };
+
+    auto record_error = [&](Error err) {
+        {
+            std::lock_guard lock(err_mu);
+            if (!first_error.has_value()) {
+                first_error = std::move(err);
+            } else if (first_error->code == ErrorCode::Cancelled &&
+                       err.code != ErrorCode::Cancelled &&
+                       !is_cancelled(external_cancel)) {
+                first_error = std::move(err);
+            }
+        }
+        stop_flag.store(true, std::memory_order_relaxed);
+    };
+
+    auto run_chain = [&](VolumeSet& vols,
+                         DecoderBundle& decoders,
+                         const SolidChainTask& task,
+                         const ExtractOptions& run_opts,
+                         const DecodedBudget& budget) -> VoidResult {
+        for (std::size_t j = task.start; j < task.end; ++j) {
+            if (entries_[j].is_directory || entries_[j].is_link) {
+                continue;
+            }
+            if (check_cancel()) {
+                return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+            }
+
+            LeaseGuard guard;
+            if (on_begin) {
+                auto begin_res = on_begin(j, entries_[j]);
+                if (!begin_res) {
+                    return std::unexpected(begin_res.error());
+                }
+                guard.lease = std::move(*begin_res);
+            }
+            if (check_cancel()) {
+                return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+            }
+
+            bool has_follower = false;
+            for (std::size_t k = j + 1u; k < task.end; ++k) {
+                if (!entries_[k].is_directory && !entries_[k].is_link) {
+                    has_follower = true;
+                    break;
+                }
+            }
+
+            Sink* sink = guard.lease.has_value() ? guard.lease->sink.get() : nullptr;
+            if (sink == nullptr && !has_follower) {
+                if (guard.lease.has_value()) {
+                    if (guard.lease->commit) {
+                        if (auto cr = guard.lease->commit(); !cr) {
+                            return cr;
+                        }
+                    }
+                    guard.committed = true;
+                }
+                continue;
+            }
+
+            if (auto dr = decode_single_member(vols, j, decoders, sink, run_opts, budget, external_cancel); !dr) {
+                return dr;
+            }
+            if (check_cancel()) {
+                return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+            }
+            if (guard.lease.has_value()) {
+                if (guard.lease->commit) {
+                    if (auto cr = guard.lease->commit(); !cr) {
+                        return cr;
+                    }
+                }
+                guard.committed = true;
+            }
+        }
+        return {};
+    };
+
+    if (workers <= 1u || tasks.size() <= 1u) {
+        std::uint64_t seq_budget = 0u;
+        const DecodedBudget budget{&seq_budget, nullptr, max_total};
+        DecoderBundle decoders;
+        ExtractOptions run_opts = options;
+        run_opts.cancel_flag = &stop_flag;
+        for (const auto& task : tasks) {
+            if (check_cancel()) {
+                record_error(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                break;
+            }
+            try {
+                if (auto res = run_chain(volumes_, decoders, task, run_opts, budget); !res) {
+                    record_error(std::move(res.error()));
+                    break;
+                }
+            } catch (const std::exception& ex) {
+                record_error(make_error(ErrorCode::IoError, ex.what()));
+                break;
+            } catch (...) {
+                record_error(make_error(ErrorCode::IoError, "unknown exception during extraction"));
+                break;
+            }
+        }
+    } else {
+        std::atomic<std::uint64_t> atomic_budget{0u};
+        std::atomic<std::size_t> next_task{0u};
+        const std::size_t thread_count = std::min<std::size_t>(workers, tasks.size());
+        const std::size_t max_open_vols = worker_max_open_volumes(workers);
+        std::vector<std::thread> pool;
+        pool.reserve(thread_count);
+        {
+            ThreadPoolGuard pool_guard{pool};
+            try {
+                for (std::size_t t = 0u; t < thread_count; ++t) {
+                    pool.emplace_back([&]() {
+                        try {
+                            VolumeSet worker_vols = volumes_.clone_for_worker(stream_mutex_, max_open_vols);
+                            DecoderBundle decoders;
+                            const DecodedBudget budget{nullptr, &atomic_budget, max_total};
+                            ExtractOptions worker_opts = options;
+                            worker_opts.cancel_flag = &stop_flag;
+                            while (true) {
+                                if (check_cancel()) {
+                                    record_error(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                                    break;
+                                }
+                                const std::size_t idx = next_task.fetch_add(1u, std::memory_order_relaxed);
+                                if (idx >= tasks.size()) {
+                                    break;
+                                }
+                                if (auto res = run_chain(worker_vols, decoders, tasks[idx], worker_opts, budget); !res) {
+                                    record_error(std::move(res.error()));
+                                    break;
+                                }
+                            }
+                        } catch (const std::exception& ex) {
+                            record_error(make_error(ErrorCode::IoError, ex.what()));
+                        } catch (...) {
+                            record_error(make_error(ErrorCode::IoError, "unknown exception in worker thread"));
+                        }
+                    });
+                }
+            } catch (const std::exception& ex) {
+                record_error(make_error(ErrorCode::IoError, ex.what()));
+            } catch (...) {
+                record_error(make_error(ErrorCode::IoError, "failed to launch worker thread"));
+            }
+        }
+    }
+
+    if (first_error.has_value()) {
+        return std::unexpected(*first_error);
     }
     return {};
 }

@@ -46,6 +46,7 @@ public:
     void clear() noexcept;
 
     [[nodiscard]] bool is_initialized() const noexcept { return ready_; }
+    [[nodiscard]] bool memory_limit_exceeded() const noexcept { return memory_limit_exceeded_; }
     [[nodiscard]] std::size_t memory_bytes() const noexcept { return static_cast<std::size_t>(size_); }
     [[nodiscard]] std::uint8_t escape_char() const noexcept { return esc_char_; }
 
@@ -184,6 +185,7 @@ private:
     std::uint8_t esc_char_ = kDefaultEscapeChar;
     bool ready_ = false;
     bool corrupt_ = false;
+    bool memory_limit_exceeded_ = false;
 };
 
 } // namespace unrarun::detail::rar4

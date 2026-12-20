@@ -354,21 +354,181 @@ TEST_CASE("entry_count_and_total_output_copy_bomb_limits") {
         }
         append_end_header(buf);
 
-        // Under generous limit: all 21 entries (21 KiB) succeed
-        {
-            auto arch = Archive::open(std::make_shared<MemoryStream>(buf));
-            CHECK(arch.has_value());
-            CHECK_EQ(arch->entries().size(), 21u);
-            CHECK(arch->test_all().has_value());
-        }
-
-        // Under 10 KiB total limit: stopped cleanly with LimitExceeded
-        {
+        // Under generous limit: all 21 entries (21 KiB) succeed (both threads=1 and threads=4)
+        for (std::uint32_t threads : {1u, 4u}) {
             OpenOptions opts;
-            opts.limits.max_total_unpacked_bytes = 10 * 1024;
+            opts.limits.max_total_unpacked_bytes = 21 * 1024;
             auto arch = Archive::open(std::make_shared<MemoryStream>(buf), opts);
             CHECK(arch.has_value());
-            auto t = arch->test_all();
+            CHECK_EQ(arch->entries().size(), 21u);
+            ExtractOptions ex_opts;
+            ex_opts.threads = threads;
+            CHECK(arch->test_all(ex_opts).has_value());
+        }
+
+        // Under 10 KiB and (21 KiB - 1) total limits: stopped cleanly with LimitExceeded
+        for (std::uint32_t threads : {1u, 4u}) {
+            for (std::uint64_t limit : {std::uint64_t{10 * 1024}, std::uint64_t{21 * 1024 - 1}}) {
+                OpenOptions opts;
+                opts.limits.max_total_unpacked_bytes = limit;
+                auto arch = Archive::open(std::make_shared<MemoryStream>(buf), opts);
+                CHECK(arch.has_value());
+                ExtractOptions ex_opts;
+                ex_opts.threads = threads;
+                auto t = arch->test_all(ex_opts);
+                CHECK(!t.has_value());
+                CHECK_EQ(t.error().code, ErrorCode::LimitExceeded);
+            }
+        }
+    }
+
+    // 3. -oi file-copy pointing to the tail of a solid chain must not double-charge predecessors
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf, 0x04); // solid archive flag
+        std::vector<std::byte> pred(4096, std::byte{0x11});
+        std::vector<std::byte> tail(1024, std::byte{0x22});
+        append_stored_file(buf, "pred.bin", pred, UINT64_MAX, 0x00);
+        append_stored_file(buf, "tail.bin", tail, UINT64_MAX, 0x40); // solid member
+        for (int i = 0; i < 5; ++i) {
+            append_file_copy(buf, "copy_" + std::to_string(i) + ".bin", "tail.bin", tail.size());
+        }
+        append_end_header(buf);
+
+        const std::uint64_t exact_total = pred.size() + tail.size() + 5u * tail.size(); // 10240 bytes
+        for (std::uint32_t threads : {1u, 4u}) {
+            OpenOptions ok_opts;
+            ok_opts.limits.max_total_unpacked_bytes = exact_total;
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf), ok_opts);
+            CHECK(arch.has_value());
+            ExtractOptions ex_opts;
+            ex_opts.threads = threads;
+            CHECK(arch->test_all(ex_opts).has_value());
+
+            OpenOptions tight_opts;
+            tight_opts.limits.max_total_unpacked_bytes = exact_total - 1u;
+            auto arch_tight = Archive::open(std::make_shared<MemoryStream>(buf), tight_opts);
+            CHECK(arch_tight.has_value());
+            auto t_tight = arch_tight->test_all(ex_opts);
+            CHECK(!t_tight.has_value());
+            CHECK_EQ(t_tight.error().code, ErrorCode::LimitExceeded);
+        }
+
+        // Parallel extract_all matches byte-for-byte under exact max_total_unpacked_bytes
+        {
+            unrarun::test::ScopedTempDir tmp("unrarun_oi_solid_par");
+            OpenOptions ok_opts;
+            ok_opts.limits.max_total_unpacked_bytes = exact_total;
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf), ok_opts);
+            CHECK(arch.has_value());
+            ExtractOptions ex_opts;
+            ex_opts.threads = 4u;
+            CHECK(arch->extract_all(tmp.path(), ex_opts).has_value());
+            CHECK(unrarun::test::read_file_bytes(tmp.path() / "pred.bin") == pred);
+            CHECK(unrarun::test::read_file_bytes(tmp.path() / "tail.bin") == tail);
+            for (int i = 0; i < 5; ++i) {
+                CHECK(unrarun::test::read_file_bytes(tmp.path() / ("copy_" + std::to_string(i) + ".bin")) == tail);
+            }
+        }
+
+        // Single read_entry of a -oi copy pointing to solid tail charges only the target bytes
+        {
+            OpenOptions ok_opts;
+            ok_opts.limits.max_total_unpacked_bytes = tail.size();
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf), ok_opts);
+            CHECK(arch.has_value());
+            auto r = arch->read_entry(2);
+            CHECK(r.has_value());
+            CHECK(*r == tail);
+
+            OpenOptions tight_opts;
+            tight_opts.limits.max_total_unpacked_bytes = tail.size() - 1u;
+            auto arch_tight = Archive::open(std::make_shared<MemoryStream>(buf), tight_opts);
+            CHECK(arch_tight.has_value());
+            auto rt = arch_tight->read_entry(2);
+            CHECK(!rt.has_value());
+            CHECK_EQ(rt.error().code, ErrorCode::LimitExceeded);
+        }
+    }
+
+    // 4. Invalid -oi redirect targets (-oi -> -oi, missing, forward) rejected with CorruptHeader
+    {
+        std::vector<std::byte> payload(16, std::byte{0x5A});
+
+        auto check_corrupt = [](const std::vector<std::byte>& archive_buf) {
+            for (std::uint32_t threads : {1u, 4u}) {
+                auto arch = Archive::open(std::make_shared<MemoryStream>(archive_buf));
+                CHECK(arch.has_value());
+                ExtractOptions ex_opts;
+                ex_opts.threads = threads;
+                auto t = arch->test_all(ex_opts);
+                CHECK(!t.has_value());
+                CHECK_EQ(t.error().code, ErrorCode::CorruptHeader);
+            }
+        };
+
+        // -oi -> -oi chain
+        {
+            auto buf = make_rar5_prefix();
+            append_main_header(buf);
+            append_stored_file(buf, "base.bin", payload);
+            append_file_copy(buf, "copy_a.bin", "base.bin", payload.size());
+            append_file_copy(buf, "copy_b.bin", "copy_a.bin", payload.size());
+            append_end_header(buf);
+            check_corrupt(buf);
+        }
+
+        // Missing target
+        {
+            auto buf = make_rar5_prefix();
+            append_main_header(buf);
+            append_file_copy(buf, "orphan.bin", "does_not_exist.bin", payload.size());
+            append_end_header(buf);
+            check_corrupt(buf);
+        }
+
+        // Forward target
+        {
+            auto buf = make_rar5_prefix();
+            append_main_header(buf);
+            append_file_copy(buf, "early.bin", "later.bin", payload.size());
+            append_stored_file(buf, "later.bin", payload);
+            append_end_header(buf);
+            check_corrupt(buf);
+        }
+    }
+
+    // 5. Large (> 1 MiB) -oi fan-out target in a solid chain uses streaming FanOutSink accurately
+    {
+        auto buf = make_rar5_prefix();
+        append_main_header(buf, 0x04);
+        std::vector<std::byte> pred(4096, std::byte{0x33});
+        std::vector<std::byte> big_tail((std::size_t{1} << 20) + 16384u, std::byte{0x44});
+        append_stored_file(buf, "pred.bin", pred, UINT64_MAX, 0x00);
+        append_stored_file(buf, "big_tail.bin", big_tail, UINT64_MAX, 0x40);
+        for (int i = 0; i < 3; ++i) {
+            append_file_copy(buf, "big_copy_" + std::to_string(i) + ".bin", "big_tail.bin", big_tail.size());
+        }
+        append_end_header(buf);
+
+        const std::uint64_t exact_total = pred.size() + big_tail.size() + 3u * big_tail.size();
+        {
+            OpenOptions ok_opts;
+            ok_opts.limits.max_total_unpacked_bytes = exact_total;
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf), ok_opts);
+            CHECK(arch.has_value());
+            ExtractOptions ex_opts;
+            ex_opts.threads = 4u;
+            CHECK(arch->test_all(ex_opts).has_value());
+        }
+        {
+            OpenOptions tight_opts;
+            tight_opts.limits.max_total_unpacked_bytes = exact_total - 1u;
+            auto arch = Archive::open(std::make_shared<MemoryStream>(buf), tight_opts);
+            CHECK(arch.has_value());
+            ExtractOptions ex_opts;
+            ex_opts.threads = 4u;
+            auto t = arch->test_all(ex_opts);
             CHECK(!t.has_value());
             CHECK_EQ(t.error().code, ErrorCode::LimitExceeded);
         }

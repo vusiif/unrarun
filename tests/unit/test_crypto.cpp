@@ -156,6 +156,34 @@ TEST_CASE("rar5_kdf_password_check_and_cache") {
     CHECK(wrong.has_value());
     CHECK(!rar5_password_check_matches(backend, *wrong, stored));
 
+    // All-zero check value exemption (with zero or non-zero tag bytes)
+    {
+        std::array<std::uint8_t, 12> zero_check{};
+        CHECK(rar5_password_check_matches(backend, *wrong, zero_check));
+        CHECK(rar5_password_check_matches(backend, *keys, zero_check));
+
+        zero_check[8] = 0xDEu;
+        zero_check[9] = 0xADu;
+        zero_check[10] = 0xBEu;
+        zero_check[11] = 0xEFu;
+        CHECK(rar5_password_check_matches(backend, *wrong, zero_check));
+    }
+
+    // Corrupt hash tag exemption (self-inconsistent stored check cannot reject password)
+    {
+        auto corrupt_tag = stored;
+        corrupt_tag[8] ^= 0x01u;
+        CHECK(rar5_password_check_matches(backend, *wrong, corrupt_tag));
+        CHECK(rar5_password_check_matches(backend, *keys, corrupt_tag));
+
+        // Flipping a check byte while recomputing a valid tag must still reject wrong keys.
+        auto valid_mismatch = stored;
+        valid_mismatch[0] ^= 0x01u;
+        const auto mh = backend.sha256(std::span<const std::uint8_t>(valid_mismatch.data(), 8u));
+        std::memcpy(valid_mismatch.data() + 8, mh.data(), 4);
+        CHECK(!rar5_password_check_matches(backend, *keys, valid_mismatch));
+    }
+
     // KDF log limit enforcement
     auto too_high = backend.derive_rar5_keys(as_u8("secret"), salt, 25, 24);
     CHECK(!too_high.has_value());

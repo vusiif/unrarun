@@ -175,7 +175,7 @@ void append_utf8(std::string& out, std::uint32_t cp) {
             continue;
         }
         const std::size_t extra = static_cast<std::size_t>(nibble & 0x03u);
-        if (index == 0u || index == 3u) {
+        if (index == 0u) {
             len += extra;
         } else {
             len += 4u + extra;

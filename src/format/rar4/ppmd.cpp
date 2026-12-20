@@ -111,6 +111,7 @@ void PpmdModel::clear() noexcept {
     esc_char_ = kDefaultEscapeChar;
     ready_ = false;
     corrupt_ = false;
+    memory_limit_exceeded_ = false;
 }
 
 // ---- bounds-checked arena access ----
@@ -641,6 +642,10 @@ std::optional<std::uint32_t> PpmdModel::create_successors(bool skip) noexcept {
         ps[num++] = s;
     }
 
+    if (up_branch < align_) {
+        corrupt_ = true;
+        return std::nullopt;
+    }
     const std::uint8_t up_sym = r8(up_branch);
     const std::uint32_t up_succ = safe_add(up_branch, 1u);
     if (corrupt_) {
@@ -687,7 +692,8 @@ std::optional<std::uint32_t> PpmdModel::create_successors(bool skip) noexcept {
             up_freq = 1u + (2u * cf + 3u * s0 - 1u) / denom;
         }
     }
-    if (corrupt_) {
+    if (corrupt_ || num == 0u) {
+        corrupt_ = true;
         return std::nullopt;
     }
 
@@ -1191,6 +1197,10 @@ void PpmdModel::rc_decode(std::uint32_t start, std::uint32_t size) noexcept {
 
 VoidResult PpmdModel::normalize(Rar4BitInput& inp) {
     for (;;) {
+        if (range_ == 0u) {
+            corrupt_ = true;
+            return std::unexpected(corrupt("PPMd range underflow"));
+        }
         if ((low_ ^ static_cast<std::uint32_t>(low_ + range_)) >= kTop) {
             if (range_ >= kBot) {
                 return {};
@@ -1210,6 +1220,7 @@ VoidResult PpmdModel::normalize(Rar4BitInput& inp) {
 // ---- public API ----
 
 Result<std::uint8_t> PpmdModel::init(Rar4BitInput& inp, std::size_t max_memory_bytes) {
+    memory_limit_exceeded_ = false;
     auto flags_r = inp.byte();
     if (!flags_r) {
         return std::unexpected(flags_r.error());
@@ -1254,6 +1265,7 @@ Result<std::uint8_t> PpmdModel::init(Rar4BitInput& inp, std::size_t max_memory_b
             return std::unexpected(corrupt("PPMd memory size exceeds format limit"));
         }
         if (mem_bytes > max_memory_bytes) {
+            memory_limit_exceeded_ = true;
             return std::unexpected(make_error(ErrorCode::LimitExceeded, "PPMd memory limit exceeded"));
         }
     } else if (!ready_ || corrupt_) {

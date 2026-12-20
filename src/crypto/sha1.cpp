@@ -60,6 +60,7 @@ void sha1_compress_state(std::array<std::uint32_t, 5>& state, const std::uint8_t
     state[2] += c;
     state[3] += d;
     state[4] += e;
+    secure_zero(w.data(), sizeof(w));
 }
 
 } // namespace
@@ -161,6 +162,7 @@ void Sha1::rar4_rewrite_block(std::span<std::uint8_t, kBlockBytes> block) noexce
     for (std::size_t i = 0; i < 16; ++i) {
         write_le32_u8(block.data() + i * 4, w[64 + i]);
     }
+    secure_zero(w.data(), sizeof(w));
 }
 
 } // namespace unrarun::detail

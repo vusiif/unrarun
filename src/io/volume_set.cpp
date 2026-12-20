@@ -282,7 +282,8 @@ Result<SeekableStream*> VolumeSet::volume(std::uint32_t index) {
         return std::unexpected(make_error(ErrorCode::MissingVolume, "requested volume index not available"));
     }
     if (!open_files_[index]) {
-        if (open_count_ >= kMaxOpenVolumes) {
+        const std::size_t cap = std::max<std::size_t>(1u, max_open_volumes_);
+        while (open_count_ >= cap) {
             std::size_t victim = open_files_.size();
             std::uint64_t oldest_seq = std::numeric_limits<std::uint64_t>::max();
             for (std::size_t i = 0; i < open_files_.size(); ++i) {
@@ -291,11 +292,12 @@ Result<SeekableStream*> VolumeSet::volume(std::uint32_t index) {
                     victim = i;
                 }
             }
-            if (victim < open_files_.size()) {
-                open_files_[victim].reset();
-                last_used_[victim] = 0u;
-                --open_count_;
+            if (victim >= open_files_.size()) {
+                break;
             }
+            open_files_[victim].reset();
+            last_used_[victim] = 0u;
+            --open_count_;
         }
         auto opened = FileStream::open(paths_[index]);
         if (!opened) {
@@ -306,6 +308,77 @@ Result<SeekableStream*> VolumeSet::volume(std::uint32_t index) {
     }
     last_used_[index] = ++access_seq_;
     return open_files_[index].get();
+}
+
+namespace {
+
+/// Thread-safe logical cursor view over a shared SeekableStream protected by a mutex.
+class LockedSeekableStreamView final : public SeekableStream {
+public:
+    LockedSeekableStreamView(
+        std::shared_ptr<SeekableStream> underlying,
+        std::shared_ptr<std::mutex> mutex)
+        : underlying_(std::move(underlying)), mutex_(std::move(mutex)) {}
+
+    Result<std::size_t> read(std::span<std::byte> out) override {
+        std::lock_guard lock(*mutex_);
+        if (auto s = underlying_->seek(pos_); !s) {
+            return std::unexpected(s.error());
+        }
+        auto r = underlying_->read(out);
+        if (!r) {
+            return std::unexpected(r.error());
+        }
+        pos_ += static_cast<std::uint64_t>(*r);
+        return r;
+    }
+
+    VoidResult seek(std::uint64_t offset) override {
+        std::lock_guard lock(*mutex_);
+        auto sz = underlying_->size();
+        if (!sz) {
+            return std::unexpected(sz.error());
+        }
+        if (offset > *sz) {
+            return std::unexpected(make_error(ErrorCode::UnexpectedEof, "seek past end of stream"));
+        }
+        pos_ = offset;
+        return {};
+    }
+
+    Result<std::uint64_t> tell() const override {
+        std::lock_guard lock(*mutex_);
+        return pos_;
+    }
+
+    Result<std::uint64_t> size() const override {
+        std::lock_guard lock(*mutex_);
+        return underlying_->size();
+    }
+
+private:
+    std::shared_ptr<SeekableStream> underlying_;
+    std::shared_ptr<std::mutex> mutex_;
+    std::uint64_t pos_ = 0;
+};
+
+} // namespace
+
+VolumeSet VolumeSet::clone_for_worker(
+    std::shared_ptr<std::mutex> stream_mutex,
+    std::size_t max_open_volumes) const {
+    if (!paths_.empty()) {
+        VolumeSet cloned(paths_);
+        cloned.max_open_volumes_ = std::max<std::size_t>(1u, std::min(max_open_volumes, kMaxOpenVolumes));
+        return cloned;
+    }
+    if (single_) {
+        if (!stream_mutex) {
+            stream_mutex = std::make_shared<std::mutex>();
+        }
+        return VolumeSet(std::make_shared<LockedSeekableStreamView>(single_, std::move(stream_mutex)));
+    }
+    return VolumeSet(std::vector<std::filesystem::path>{});
 }
 
 SliceReader::SliceReader(VolumeSet& volumes, std::span<const DataSlice> slices)

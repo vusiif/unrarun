@@ -21,6 +21,10 @@ enum class Rar4FilterKind : std::uint8_t {
     Audio = 5,
 };
 
+/// Returns true when `code` is non-empty and its byte-wise XOR checksum equals 0.
+[[nodiscard]] bool validate_rar4_filter_xor(
+    std::span<const std::uint8_t> code) noexcept;
+
 /// Recognizes one of the 6 standard RAR3/4 filters by XOR checksum + (length, CRC32).
 /// Returns std::nullopt for non-standard / custom RarVM bytecode (which unrarun rejects).
 [[nodiscard]] std::optional<Rar4FilterKind> identify_rar4_standard_filter(

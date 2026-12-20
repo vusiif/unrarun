@@ -9,6 +9,7 @@
 
 #include <unrarun/options.hpp>
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -47,7 +48,8 @@ public:
     [[nodiscard]] bool has_encrypted_headers() const noexcept override { return has_encrypted_headers_; }
     [[nodiscard]] bool needs_password() const noexcept override;
     [[nodiscard]] const DecodeLimits& limits() const noexcept override { return options_.limits; }
-    [[nodiscard]] VoidResult verify_password() const override;
+    [[nodiscard]] VoidResult verify_password(
+        const std::atomic<bool>* cancel_flag = nullptr) const override;
 
     [[nodiscard]] VoidResult extract_entry(
         std::size_t index,
@@ -59,7 +61,42 @@ public:
         const Archive::EndCallback& on_end,
         const ExtractOptions& options) override;
 
+    [[nodiscard]] VoidResult extract_parallel(
+        const ParallelBeginCallback& on_begin,
+        const ExtractOptions& options) override;
+
 private:
+    struct DecodedBudget {
+        std::uint64_t* seq = nullptr;
+        std::atomic<std::uint64_t>* atomic = nullptr;
+        std::uint64_t limit = 0;
+
+        [[nodiscard]] bool reserve(std::uint64_t bytes) const noexcept {
+            if (limit == 0u) {
+                return true;
+            }
+            if (atomic != nullptr) {
+                std::uint64_t cur = atomic->load(std::memory_order_relaxed);
+                while (true) {
+                    if (bytes > limit || cur > limit - bytes) {
+                        return false;
+                    }
+                    if (atomic->compare_exchange_weak(
+                            cur, cur + bytes, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        return true;
+                    }
+                }
+            }
+            if (seq != nullptr) {
+                if (bytes > limit || *seq > limit - bytes) {
+                    return false;
+                }
+                *seq += bytes;
+            }
+            return true;
+        }
+    };
+
     struct EntryMeta {
         std::vector<DataSlice> slices;
         std::optional<Rar5EncryptParams> encrypt;
@@ -73,18 +110,25 @@ private:
     [[nodiscard]] Result<Rar5DerivedKeys> resolve_keys(const Rar5EncryptParams& params) const;
     [[nodiscard]] std::size_t solid_chain_start(std::size_t index) const noexcept;
     [[nodiscard]] std::uint64_t solid_chain_output_size(std::size_t start_idx, std::size_t end_inclusive) const noexcept;
+    [[nodiscard]] Result<std::size_t> resolve_file_copy_target(std::size_t index) const;
     [[nodiscard]] VoidResult extract_entry_internal(
+        VolumeSet& volumes,
         std::size_t index,
         Sink& sink,
         const ExtractOptions& options,
-        std::uint64_t* total_decoded_budget);
+        const DecodedBudget& budget,
+        const std::atomic<bool>* external_cancel = nullptr,
+        bool charge_predecessors = true) const;
     void ensure_copy_target_index() const;
     [[nodiscard]] VoidResult decode_single_member(
+        VolumeSet& volumes,
         std::size_t index,
         Rar5Decoder& decoder,
         Sink* sink,
         const ExtractOptions& options,
-        std::uint64_t* total_decoded_budget);
+        const DecodedBudget& budget,
+        const std::atomic<bool>* external_cancel = nullptr,
+        bool charge_budget = true) const;
 
     VolumeSet volumes_;
     OpenOptions options_;

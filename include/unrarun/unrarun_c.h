@@ -65,7 +65,23 @@ typedef struct unrarun_error {
     char message[256];
 } unrarun_error_t;
 
+/*
+ * ABI versioning & thread-safety notes:
+ * - Every public options, vtable, and entry-info struct begins with `uint32_t struct_size`.
+ *   Initialize `unrarun_open_options_t` and `unrarun_extract_options_t` via their `*_init()`
+ *   helpers, and set `struct_size = (uint32_t)sizeof(s)` on `unrarun_stream_vtable_t`.
+ *   For `unrarun_entry_info_t` (output struct), `struct_size == 0` is accepted as
+ *   `sizeof(unrarun_entry_info_t)`.
+ * - An `unrarun_archive_t` handle is NOT safe for concurrent calls from multiple threads.
+ *   Batch APIs (`unrarun_archive_test_all`, `unrarun_archive_extract_all`) parallelize
+ *   internally when `threads == 0` (auto) or `threads > 1`.
+ * - Custom `unrarun_stream_vtable_t` callbacks are serialized by an internal mutex when
+ *   worker threads run concurrently.
+ */
+
 typedef struct unrarun_open_options {
+    /* Size of this struct in bytes; set by unrarun_open_options_init(). */
+    uint32_t struct_size;
     /* Optional null-terminated UTF-8 password (nullable). */
     const char* password;
     uint64_t max_dictionary_bytes;
@@ -86,12 +102,18 @@ typedef struct unrarun_open_options {
 } unrarun_open_options_t;
 
 typedef struct unrarun_extract_options {
+    /* Size of this struct in bytes; set by unrarun_extract_options_init(). */
+    uint32_t struct_size;
     int verify_checksum;
     int overwrite_existing;
     int preserve_mtime;
+    /* Worker thread count for batch operations (1 = single-threaded, 0 = auto-detect). */
+    uint32_t threads;
 } unrarun_extract_options_t;
 
 typedef struct unrarun_stream_vtable {
+    /* Size of this struct in bytes; caller must set to (uint32_t)sizeof(*vtable). */
+    uint32_t struct_size;
     /* Read up to `capacity` bytes into `buffer`; write actual count to `*out_read` (0 at EOF). */
     unrarun_status_t (*read)(void* user_data, void* buffer, size_t capacity, size_t* out_read);
     /* Seek to absolute byte `offset`. */
@@ -107,6 +129,8 @@ typedef struct unrarun_stream_vtable {
 typedef unrarun_status_t (*unrarun_sink_fn)(const void* data, size_t size, void* user_data);
 
 typedef struct unrarun_entry_info {
+    /* Size of this struct in bytes (0 is accepted as sizeof(unrarun_entry_info_t)). */
+    uint32_t struct_size;
     /* Borrowed UTF-8 archive-internal path (normalized with '/'); valid for archive lifetime. */
     const char* name;
     /* Borrowed raw filename bytes from archive header (nullable when size is 0). */

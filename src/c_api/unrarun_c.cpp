@@ -11,6 +11,7 @@
 #include "crypto/secure_zero.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -160,6 +161,58 @@ unrarun::OpenOptions convert_open_options(const unrarun_open_options_t* c_opts) 
     return out;
 }
 
+constexpr std::size_t kMinOpenOptionsSize =
+    offsetof(unrarun_open_options_t, open_volumes) + sizeof(int);
+constexpr std::size_t kMinExtractOptionsSize =
+    offsetof(unrarun_extract_options_t, preserve_mtime) + sizeof(int);
+constexpr std::size_t kExtractOptionsThreadsEnd =
+    offsetof(unrarun_extract_options_t, threads) + sizeof(std::uint32_t);
+constexpr std::size_t kMinStreamVtableSize =
+    offsetof(unrarun_stream_vtable_t, user_data) + sizeof(void*);
+constexpr std::size_t kMinEntryInfoSize =
+    offsetof(unrarun_entry_info_t, redirect_target) + sizeof(const char*);
+
+bool validate_open_options(const unrarun_open_options_t* c_opts, unrarun_error_t* err_out) noexcept {
+    if (c_opts == nullptr) {
+        return true;
+    }
+    if (static_cast<std::size_t>(c_opts->struct_size) < kMinOpenOptionsSize) {
+        write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "invalid open options struct_size");
+        return false;
+    }
+    return true;
+}
+
+bool validate_extract_options(const unrarun_extract_options_t* c_opts, unrarun_error_t* err_out) noexcept {
+    if (c_opts == nullptr) {
+        return true;
+    }
+    if (static_cast<std::size_t>(c_opts->struct_size) < kMinExtractOptionsSize) {
+        write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "invalid extract options struct_size");
+        return false;
+    }
+    return true;
+}
+
+bool validate_stream_vtable(const unrarun_stream_vtable_t* vtable, unrarun_error_t* err_out) noexcept {
+    if (vtable == nullptr) {
+        write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "stream vtable and callbacks must not be null");
+        return false;
+    }
+    if (static_cast<std::size_t>(vtable->struct_size) < kMinStreamVtableSize) {
+        write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "invalid stream vtable struct_size");
+        return false;
+    }
+    if (vtable->read == nullptr
+        || vtable->seek == nullptr
+        || vtable->tell == nullptr
+        || vtable->size == nullptr) {
+        write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "stream vtable and callbacks must not be null");
+        return false;
+    }
+    return true;
+}
+
 unrarun::ExtractOptions convert_extract_options(const unrarun_extract_options_t* c_opts) noexcept {
     unrarun::ExtractOptions out{};
     if (c_opts == nullptr) {
@@ -168,6 +221,9 @@ unrarun::ExtractOptions convert_extract_options(const unrarun_extract_options_t*
     out.verify_checksum = (c_opts->verify_checksum != 0);
     out.overwrite_existing = (c_opts->overwrite_existing != 0);
     out.preserve_mtime = (c_opts->preserve_mtime != 0);
+    if (static_cast<std::size_t>(c_opts->struct_size) >= kExtractOptionsThreadsEnd) {
+        out.threads = c_opts->threads;
+    }
     return out;
 }
 
@@ -274,6 +330,8 @@ void unrarun_open_options_init(unrarun_open_options_t* opts) {
     if (opts == nullptr) {
         return;
     }
+    std::memset(opts, 0, sizeof(*opts));
+    opts->struct_size = static_cast<std::uint32_t>(sizeof(*opts));
     try {
         const unrarun::OpenOptions defaults{};
         opts->password = nullptr;
@@ -294,6 +352,7 @@ void unrarun_open_options_init(unrarun_open_options_t* opts) {
         opts->open_volumes = defaults.open_volumes ? 1 : 0;
     } catch (...) {
         std::memset(opts, 0, sizeof(*opts));
+        opts->struct_size = static_cast<std::uint32_t>(sizeof(*opts));
     }
 }
 
@@ -301,13 +360,17 @@ void unrarun_extract_options_init(unrarun_extract_options_t* opts) {
     if (opts == nullptr) {
         return;
     }
+    std::memset(opts, 0, sizeof(*opts));
+    opts->struct_size = static_cast<std::uint32_t>(sizeof(*opts));
     try {
         const unrarun::ExtractOptions defaults{};
         opts->verify_checksum = defaults.verify_checksum ? 1 : 0;
         opts->overwrite_existing = defaults.overwrite_existing ? 1 : 0;
         opts->preserve_mtime = defaults.preserve_mtime ? 1 : 0;
+        opts->threads = defaults.threads;
     } catch (...) {
         std::memset(opts, 0, sizeof(*opts));
+        opts->struct_size = static_cast<std::uint32_t>(sizeof(*opts));
     }
 }
 
@@ -324,6 +387,9 @@ unrarun_status_t unrarun_archive_open_file(
         *out_archive = nullptr;
         if (utf8_path == nullptr || utf8_path[0] == '\0') {
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "utf8_path must not be null or empty");
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
+        if (!validate_open_options(opts, err_out)) {
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
 
@@ -355,12 +421,10 @@ unrarun_status_t unrarun_archive_open_stream(
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
         *out_archive = nullptr;
-        if (vtable == nullptr
-            || vtable->read == nullptr
-            || vtable->seek == nullptr
-            || vtable->tell == nullptr
-            || vtable->size == nullptr) {
-            write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "stream vtable and callbacks must not be null");
+        if (!validate_stream_vtable(vtable, err_out)) {
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
+        if (!validate_open_options(opts, err_out)) {
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
 
@@ -478,6 +542,11 @@ unrarun_status_t unrarun_archive_entry_info(
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "archive and out_info must not be null");
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
+        if (out_info->struct_size != 0u &&
+            static_cast<std::size_t>(out_info->struct_size) < kMinEntryInfoSize) {
+            write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "invalid entry_info struct_size");
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
         const auto entries = archive->archive.entries();
         if (index >= entries.size()) {
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "entry index out of range");
@@ -486,6 +555,7 @@ unrarun_status_t unrarun_archive_entry_info(
 
         const unrarun::EntryInfo& e = entries[index];
         std::memset(out_info, 0, sizeof(*out_info));
+        out_info->struct_size = static_cast<std::uint32_t>(sizeof(*out_info));
         out_info->name = e.name.c_str();
         out_info->raw_name = e.raw_name.empty()
             ? nullptr
@@ -577,6 +647,9 @@ unrarun_status_t unrarun_archive_read_entry(
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "archive must not be null");
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
+        if (!validate_extract_options(opts, err_out)) {
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
 
         const unrarun::ExtractOptions cpp_opts = convert_extract_options(opts);
         auto res = archive->archive.read_entry(index, cpp_opts);
@@ -624,6 +697,9 @@ unrarun_status_t unrarun_archive_extract_entry(
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "archive and sink must not be null");
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
+        if (!validate_extract_options(opts, err_out)) {
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
         CSinkAdapter adapter(sink, user_data);
         const unrarun::ExtractOptions cpp_opts = convert_extract_options(opts);
         auto res = archive->archive.extract_entry(index, adapter, cpp_opts);
@@ -648,6 +724,9 @@ unrarun_status_t unrarun_archive_test_all(
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "archive must not be null");
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
+        if (!validate_extract_options(opts, err_out)) {
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
         const unrarun::ExtractOptions cpp_opts = convert_extract_options(opts);
         auto res = archive->archive.test_all(cpp_opts);
         if (!res) {
@@ -670,6 +749,9 @@ unrarun_status_t unrarun_archive_extract_all(
     try {
         if (archive == nullptr || utf8_dest_dir == nullptr || utf8_dest_dir[0] == '\0') {
             write_error(err_out, UNRARUN_ERR_INVALID_ARGUMENT, "archive and utf8_dest_dir must not be null or empty");
+            return UNRARUN_ERR_INVALID_ARGUMENT;
+        }
+        if (!validate_extract_options(opts, err_out)) {
             return UNRARUN_ERR_INVALID_ARGUMENT;
         }
         const unrarun::ExtractOptions cpp_opts = convert_extract_options(opts);
