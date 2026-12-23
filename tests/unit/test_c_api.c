@@ -652,6 +652,8 @@ int main(void) {
             }
         }
     }
+#else
+    puts("[SKIP] UNRARUN_TEST_ARCHIVE_PATH not defined; skipping real fixture C API round-trip");
 #endif
 
     puts("C API tests passed");

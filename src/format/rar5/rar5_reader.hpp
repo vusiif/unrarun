@@ -65,6 +65,11 @@ public:
         const ParallelBeginCallback& on_begin,
         const ExtractOptions& options) override;
 
+    [[nodiscard]] VoidResult extract_parallel(
+        const ParallelBeginCallback& on_begin,
+        const ExtractOptions& options,
+        const OpenExtractedTargetCallback& open_extracted_target) override;
+
 private:
     struct DecodedBudget {
         std::uint64_t* seq = nullptr;

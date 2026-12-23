@@ -33,6 +33,13 @@ using ParallelBeginCallback = std::function<Result<std::optional<ParallelSinkLea
     std::size_t index,
     const EntryInfo& entry)>;
 
+/// Thread-safe optional callback used by Phase 2 (`-oi` file copies) to reopen a target
+/// entry already committed to disk during Phase 1. Returning `nullptr` falls back to
+/// decoding the target from the archive stream.
+using OpenExtractedTargetCallback = std::function<Result<std::unique_ptr<SeekableStream>>(
+    std::size_t target_index,
+    const EntryInfo& target_entry)>;
+
 [[nodiscard]] inline std::uint32_t resolve_worker_threads(std::uint32_t requested) noexcept {
     if (requested == 0u) {
         const unsigned int hw = std::thread::hardware_concurrency();
@@ -83,6 +90,16 @@ public:
     [[nodiscard]] virtual VoidResult extract_parallel(
         const ParallelBeginCallback& on_begin,
         const ExtractOptions& options) = 0;
+
+    /// Parallel extraction overload allowing Phase 2 (`-oi` file copies) to stream from
+    /// targets already committed in Phase 1. Defaults to forwarding to the 2-arg overload.
+    [[nodiscard]] virtual VoidResult extract_parallel(
+        const ParallelBeginCallback& on_begin,
+        const ExtractOptions& options,
+        const OpenExtractedTargetCallback& open_extracted_target) {
+        (void)open_extracted_target;
+        return extract_parallel(on_begin, options);
+    }
 };
 
 } // namespace unrarun::detail

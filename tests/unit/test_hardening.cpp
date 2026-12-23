@@ -221,36 +221,38 @@ TEST_CASE("hostile_headers_and_limits_rejected_cleanly") {
 
     // 3. Dictionary limit exceeded & cancellation on real fixture
     const auto real_path = unrarun::test::rarchive_data_dir() / "generated" / "many-blocks.rar";
-    if (std::filesystem::exists(real_path)) {
-        OpenOptions tiny_dict;
-        tiny_dict.limits.max_dictionary_bytes = 64 * 1024; // 64 KiB < 128 KiB minimum RAR5 dict
-        auto arch = Archive::open(real_path, tiny_dict);
-        CHECK(arch.has_value());
-        auto t = arch->test_all();
-        CHECK(!t.has_value());
-        CHECK_EQ(t.error().code, ErrorCode::LimitExceeded);
+    if (!std::filesystem::exists(real_path)) {
+        SKIP("third_party/rarchive/tests/data/generated/many-blocks.rar fixture not present");
+    }
 
-        // Pre-triggered cancellation flag
-        auto arch2 = Archive::open(real_path);
-        CHECK(arch2.has_value());
-        std::atomic<bool> cancel{true};
-        ExtractOptions ex_opts;
-        ex_opts.cancel_flag = &cancel;
-        auto cr = arch2->test_all(ex_opts);
-        CHECK(!cr.has_value());
-        CHECK_EQ(cr.error().code, ErrorCode::Cancelled);
+    OpenOptions tiny_dict;
+    tiny_dict.limits.max_dictionary_bytes = 64 * 1024; // 64 KiB < 128 KiB minimum RAR5 dict
+    auto arch = Archive::open(real_path, tiny_dict);
+    CHECK(arch.has_value());
+    auto t = arch->test_all();
+    CHECK(!t.has_value());
+    CHECK_EQ(t.error().code, ErrorCode::LimitExceeded);
 
-        // Corrupted payload byte detected
-        auto raw = unrarun::test::read_file_bytes(real_path);
-        raw[raw.size() / 2] ^= std::byte{0x55};
-        auto corrupted = Archive::open(std::make_shared<MemoryStream>(std::move(raw)));
-        if (corrupted.has_value()) {
-            auto r = corrupted->test_all();
-            CHECK(!r.has_value());
-            CHECK(r.error().code == ErrorCode::CorruptData ||
-                  r.error().code == ErrorCode::ChecksumMismatch ||
-                  r.error().code == ErrorCode::UnexpectedEof);
-        }
+    // Pre-triggered cancellation flag
+    auto arch2 = Archive::open(real_path);
+    CHECK(arch2.has_value());
+    std::atomic<bool> cancel{true};
+    ExtractOptions ex_opts;
+    ex_opts.cancel_flag = &cancel;
+    auto cr = arch2->test_all(ex_opts);
+    CHECK(!cr.has_value());
+    CHECK_EQ(cr.error().code, ErrorCode::Cancelled);
+
+    // Corrupted payload byte detected
+    auto raw = unrarun::test::read_file_bytes(real_path);
+    raw[raw.size() / 2] ^= std::byte{0x55};
+    auto corrupted = Archive::open(std::make_shared<MemoryStream>(std::move(raw)));
+    if (corrupted.has_value()) {
+        auto r = corrupted->test_all();
+        CHECK(!r.has_value());
+        CHECK(r.error().code == ErrorCode::CorruptData ||
+              r.error().code == ErrorCode::ChecksumMismatch ||
+              r.error().code == ErrorCode::UnexpectedEof);
     }
 }
 

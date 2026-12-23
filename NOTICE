@@ -9,12 +9,37 @@ studied from the following permissively licensed open-source projects (all
 compatible with GPL-3.0-or-later):
 
 1. rarchive (MIT License)
-   - Decoder architecture and RAR5 test fixtures used during local testing.
+   - Copyright (c) 2026 Özer Güzel (gelenmedya)
+   - Repository: https://github.com/gelenmedya/rarchive (reference checkout: 174563e, v0.1.2)
+   - Decoder architecture and RAR test fixtures used during local testing.
+   - Note on test fixtures in rarchive (`tests/data/`):
+     * Generated RAR 1.5-4.x fixtures (`tests/data/rar4/`, except `real/`) were
+       produced with the `rars` crate writer 0.12.3 (Apache-2.0); `rar4/real/`
+       contains historical RAR/WinRAR (1.54, 2.50, 3.00, 4.20) archives taken
+       from `rars` 0.12.3 (https://crates.io/crates/rars, Apache-2.0).
+     * Encrypted RAR5 fixtures in `tests/data/generated/` (`enc-files.rar`,
+       `enc-solid-headers.rar`) and non-WinRAR volume sets in
+       `tests/data/volumes/` (`vol.partN.rar`, `vol-solid.rar/.r00/.r01`,
+       `vol-enc.partN.rar`) were built by the `rars` crate.
+     * `tests/data/generated/many-blocks.rar` and
+       `tests/data/volumes/vol-pw*.partN.rar` were built by WinRAR 7.12.
 
-2. rar-rs (BSD-2-Clause License, with portions ported from bitplane/rars under
-   Apache-2.0 License)
+2. rar-rs (BSD-2-Clause License, with third-party portions noted below)
+   - Copyright (c) 2025, librar contributors
+   - Copyright (c) 2026, yjdyamv
+   - Repository: https://github.com/yjdyamv/rar-rs (reference checkout: dfd91fe3, v0.23.0)
    - RAR5/RAR7 format documentation, edge-case behavior, and differential
      test archive generation.
+   - Upstream third-party portions documented by rar-rs:
+     * `rars` (Apache-2.0 License), ported from https://github.com/bitplane/rars
+       at revision `c08a17b` (RAR5 recovery record, BLAKE2sp, KDF/MAC patterns,
+       filters, match finder, and RAR 1.5-4.x decoders).
+     * `libarchive` RAR5 reader (`archive_read_support_format_rar5.c`,
+       Grzegorz Antoniak, 2018, BSD-2-Clause License), credited as an analysis
+       reference for the RAR5 LZSS+Huffman codec.
 
-3. rardecode (BSD-2-Clause License, Copyright (c) 2015 Nicholas Waples)
+3. rardecode/v2 (BSD-2-Clause License)
+   - Copyright (c) 2015, Nicholas Waples
+   - Repository: https://github.com/nwaples/rardecode (Go module:
+     github.com/nwaples/rardecode/v2, reference checkout: f557bc9)
    - RAR5 bitstream and multi-volume cross-check reference.

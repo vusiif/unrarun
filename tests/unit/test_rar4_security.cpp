@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <string>
@@ -1120,7 +1121,7 @@ TEST_CASE("rar4_encrypted_error_mapping_preserves_unsupported_and_limits") {
         CHECK_EQ(ex.error().code, ErrorCode::LimitExceeded);
     }
 
-    // Non-hp encrypted entry hitting default 128 MiB PPMd cap still maps to WrongPassword.
+    // REQ-6: Non-hp encrypted entry hitting default 128 MiB PPMd cap preserves LimitExceeded.
     {
         const auto ppmd_129mb = build_ppmd_block(0xA3u, 128u); // PPMd + reset, order=4, 129 MiB
         const auto bytes = make_encrypted_v29_rar(crypto, pw, ppmd_129mb, 4u, false);
@@ -1131,7 +1132,7 @@ TEST_CASE("rar4_encrypted_error_mapping_preserves_unsupported_and_limits") {
         TestNullSink sink;
         const auto ex = (*reader)->extract_entry(0u, sink, ExtractOptions{});
         CHECK(!ex.has_value());
-        CHECK_EQ(ex.error().code, ErrorCode::WrongPassword);
+        CHECK_EQ(ex.error().code, ErrorCode::LimitExceeded);
     }
 }
 
@@ -1237,6 +1238,312 @@ TEST_CASE("rar4_solid_chain_survives_intervening_non_solid_directory") {
     ExtractOptions ex4;
     ex4.threads = 4u;
     CHECK(arch_res->test_all(ex4).has_value());
+}
+
+void write_rar4_file(const std::filesystem::path& path, std::span<const std::byte> data) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    CHECK(static_cast<bool>(ofs));
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    CHECK(static_cast<bool>(ofs));
+}
+
+std::vector<std::byte> make_rar4_volume_part(
+    bool is_first,
+    bool has_next,
+    std::uint16_t file_flags,
+    std::uint8_t unpack_version,
+    std::uint8_t method_byte,
+    std::string_view name,
+    std::uint64_t unpacked_size,
+    std::uint32_t file_crc,
+    std::span<const std::uint8_t> payload,
+    std::span<const std::uint8_t> salt = {}) {
+    std::vector<std::uint8_t> arch;
+    arch.insert(arch.end(), rar4::kRar4Signature.begin(), rar4::kRar4Signature.end());
+
+    std::vector<std::uint8_t> main_hdr(13u, 0u);
+    main_hdr[2] = kBlockMain;
+    const std::uint16_t mflags = static_cast<std::uint16_t>(
+        kMainFlagVolume | kMainFlagNewNumbering | (is_first ? kMainFlagFirstVolume : 0u));
+    write_le16_u8(main_hdr.data() + 3, mflags);
+    write_le16_u8(main_hdr.data() + 5, 13u);
+    stamp_header_crc16(main_hdr);
+    arch.insert(arch.end(), main_hdr.begin(), main_hdr.end());
+
+    append_rar4_file_block(arch, file_flags, unpack_version, method_byte, name, unpacked_size, file_crc, payload, salt);
+
+    std::vector<std::uint8_t> end_hdr(7u, 0u);
+    end_hdr[2] = kBlockEnd;
+    write_le16_u8(end_hdr.data() + 3, has_next ? kEndFlagNextVolume : std::uint16_t{0u});
+    write_le16_u8(end_hdr.data() + 5, 7u);
+    stamp_header_crc16(end_hdr);
+    arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+
+    std::vector<std::byte> out(arch.size());
+    std::memcpy(out.data(), arch.data(), arch.size());
+    return out;
+}
+
+TEST_CASE("rar4_verify_password_skips_zero_byte_and_enforces_total_budget") {
+    XorTestCryptoBackend crypto;
+    const std::string_view pw = "secret";
+    const std::span<const std::uint8_t> pw_u8(
+        reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size());
+    const std::array<std::uint8_t, 8> salt1 = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+    const std::array<std::uint8_t, 8> salt2 = {9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};
+
+    auto xor_encrypt_16 = [&](std::span<const std::uint8_t> plain,
+                              std::span<const std::uint8_t, 8> salt) {
+        auto buf = pad_to_16(std::vector<std::uint8_t>(plain.begin(), plain.end()));
+        auto keys = crypto.derive_rar4_keys(pw_u8, salt);
+        crypto.aes128_cbc_decrypt_inplace(keys.aes_key, keys.iv, buf);
+        return buf;
+    };
+
+    // REQ-4: 0-byte encrypted entry with packed_size > 0 followed by non-empty encrypted entry.
+    // Wrong password must NOT falsely pass on the 0-byte entry.
+    {
+        const std::array<std::uint8_t, 4> plain = {'A', 'B', 'C', 'D'};
+        const std::uint32_t plain_crc = crc32_bytes(plain);
+        const std::vector<std::uint8_t> empty_ct(16u, 0xEEu);
+        const auto real_ct = xor_encrypt_16(plain, salt2);
+
+        std::vector<std::uint8_t> arch;
+        arch.insert(arch.end(), rar4::kRar4Signature.begin(), rar4::kRar4Signature.end());
+        std::vector<std::uint8_t> main_hdr(13u, 0u);
+        main_hdr[2] = kBlockMain;
+        write_le16_u8(main_hdr.data() + 5, 13u);
+        stamp_header_crc16(main_hdr);
+        arch.insert(arch.end(), main_hdr.begin(), main_hdr.end());
+
+        const auto enc_flags = static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt);
+        append_rar4_file_block(arch, enc_flags, 29u, 0x33u, "empty.bin", 0u, 0u, empty_ct, salt1);
+        append_rar4_file_block(arch, enc_flags, 29u, 0x30u, "real.bin", plain.size(), plain_crc, real_ct, salt2);
+
+        std::vector<std::uint8_t> end_hdr(7u, 0u);
+        end_hdr[2] = kBlockEnd;
+        write_le16_u8(end_hdr.data() + 5, 7u);
+        stamp_header_crc16(end_hdr);
+        arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+
+        std::vector<std::byte> bytes(arch.size());
+        std::memcpy(bytes.data(), arch.data(), arch.size());
+        auto stream = std::make_shared<MemoryStream>(bytes);
+
+        OpenOptions wrong_opts;
+        wrong_opts.password = "wrong";
+        auto wrong_reader = Rar4Reader::open_stream(stream, 0u, wrong_opts, crypto);
+        CHECK(wrong_reader.has_value());
+        const auto wrong_vp = (*wrong_reader)->verify_password();
+        CHECK(!wrong_vp.has_value());
+        CHECK_EQ(wrong_vp.error().code, ErrorCode::WrongPassword);
+
+        OpenOptions ok_opts;
+        ok_opts.password = std::string(pw);
+        auto ok_reader = Rar4Reader::open_stream(stream, 0u, ok_opts, crypto);
+        CHECK(ok_reader.has_value());
+        CHECK((*ok_reader)->verify_password().has_value());
+    }
+
+    // REQ-5: Solid chain where a 1-byte encrypted entry sits behind a 64-byte encrypted lead entry.
+    // verify_password() must enforce DecodeLimits::max_total_unpacked_bytes.
+    {
+        const std::vector<std::uint8_t> lead_plain(64u, 0x4Cu);
+        const std::array<std::uint8_t, 1> tail_plain = {0x58u};
+        const auto lead_ct = xor_encrypt_16(lead_plain, salt1);
+        const auto tail_ct = xor_encrypt_16(tail_plain, salt2);
+
+        std::vector<std::uint8_t> arch;
+        arch.insert(arch.end(), rar4::kRar4Signature.begin(), rar4::kRar4Signature.end());
+        std::vector<std::uint8_t> main_hdr(13u, 0u);
+        main_hdr[2] = kBlockMain;
+        write_le16_u8(main_hdr.data() + 3, kMainFlagSolid);
+        write_le16_u8(main_hdr.data() + 5, 13u);
+        stamp_header_crc16(main_hdr);
+        arch.insert(arch.end(), main_hdr.begin(), main_hdr.end());
+
+        const auto lead_flags = static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt);
+        const auto tail_flags = static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt | kFileFlagSolid);
+        append_rar4_file_block(
+            arch, lead_flags, 29u, 0x30u, "lead.bin", lead_plain.size(), crc32_bytes(lead_plain), lead_ct, salt1);
+        append_rar4_file_block(
+            arch, tail_flags, 29u, 0x30u, "tail.bin", tail_plain.size(), crc32_bytes(tail_plain), tail_ct, salt2);
+
+        std::vector<std::uint8_t> end_hdr(7u, 0u);
+        end_hdr[2] = kBlockEnd;
+        write_le16_u8(end_hdr.data() + 5, 7u);
+        stamp_header_crc16(end_hdr);
+        arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+
+        std::vector<std::byte> bytes(arch.size());
+        std::memcpy(bytes.data(), arch.data(), arch.size());
+        auto stream = std::make_shared<MemoryStream>(bytes);
+
+        OpenOptions tight_opts;
+        tight_opts.password = std::string(pw);
+        tight_opts.limits.max_total_unpacked_bytes = 32u;
+        auto tight_reader = Rar4Reader::open_stream(stream, 0u, tight_opts, crypto);
+        CHECK(tight_reader.has_value());
+        const auto tight_vp = (*tight_reader)->verify_password();
+        CHECK(!tight_vp.has_value());
+        CHECK_EQ(tight_vp.error().code, ErrorCode::LimitExceeded);
+
+        OpenOptions ok_opts;
+        ok_opts.password = std::string(pw);
+        ok_opts.limits.max_total_unpacked_bytes = 64u;
+        auto ok_reader = Rar4Reader::open_stream(stream, 0u, ok_opts, crypto);
+        CHECK(ok_reader.has_value());
+        CHECK((*ok_reader)->verify_password().has_value());
+    }
+}
+
+TEST_CASE("rar4_truncated_aes_tail_and_split_continuation_mismatch") {
+    // REQ-8 RAR4 parity: truncated non-16-byte-aligned AES tail must error (never silently drop bytes).
+    {
+        XorTestCryptoBackend crypto;
+        const std::string_view pw = "secret";
+        const std::vector<std::uint8_t> unaligned_ct(20u, 0xAAu); // 16 + 4 trailing bytes
+        std::vector<std::uint8_t> arch;
+        arch.insert(arch.end(), rar4::kRar4Signature.begin(), rar4::kRar4Signature.end());
+        std::vector<std::uint8_t> main_hdr(13u, 0u);
+        main_hdr[2] = kBlockMain;
+        write_le16_u8(main_hdr.data() + 5, 13u);
+        stamp_header_crc16(main_hdr);
+        arch.insert(arch.end(), main_hdr.begin(), main_hdr.end());
+        const std::array<std::uint8_t, 8> salt1 = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        append_rar4_file_block(
+            arch,
+            static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt),
+            29u,
+            0x30u,
+            "tail.bin",
+            16u,
+            0u,
+            unaligned_ct,
+            salt1);
+        std::vector<std::uint8_t> end_hdr(7u, 0u);
+        end_hdr[2] = kBlockEnd;
+        write_le16_u8(end_hdr.data() + 5, 7u);
+        stamp_header_crc16(end_hdr);
+        arch.insert(arch.end(), end_hdr.begin(), end_hdr.end());
+        std::vector<std::byte> stored_bytes(arch.size());
+        std::memcpy(stored_bytes.data(), arch.data(), arch.size());
+
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        auto reader = Rar4Reader::open_stream(std::make_shared<MemoryStream>(stored_bytes), 0u, opts, crypto);
+        CHECK(reader.has_value());
+        ExtractOptions no_crc;
+        no_crc.verify_checksum = false;
+        TestNullSink sink;
+        const auto ex = (*reader)->extract_entry(0u, sink, no_crc);
+        CHECK(!ex.has_value());
+        CHECK(ex.error().code == ErrorCode::CorruptData || ex.error().code == ErrorCode::WrongPassword);
+    }
+
+    // REQ-8 RAR4 parity: RAR 2.0 encrypted stored entry with non-16-byte-aligned tail must error.
+    {
+        const std::vector<std::uint8_t> unaligned_ct(20u, 0xBBu);
+        const std::vector<std::uint8_t> dummy_pt(16u, 0u);
+        const auto v20_bytes = make_legacy_encrypted_stored_rar(20u, "tail20.bin", dummy_pt, unaligned_ct);
+        OpenOptions opts;
+        opts.password = "password";
+        auto arch = Archive::open(std::make_shared<MemoryStream>(v20_bytes), opts);
+        CHECK(arch.has_value());
+        ExtractOptions no_crc;
+        no_crc.verify_checksum = false;
+        const auto out = arch->read_entry(0u, no_crc);
+        CHECK(!out.has_value());
+        CHECK(out.error().code == ErrorCode::CorruptData || out.error().code == ErrorCode::WrongPassword);
+    }
+
+    // REQ-8 RAR4 parity: multi-salt split AES entry with unaligned trailing bytes in part1 must error.
+    {
+        const std::array<std::uint8_t, 8> salt1 = {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
+        const std::array<std::uint8_t, 8> salt2 = {2u, 2u, 2u, 2u, 2u, 2u, 2u, 2u};
+        const std::vector<std::uint8_t> part1_ct(20u, 0xCCu); // 16 + 4 trailing bytes
+        const std::vector<std::uint8_t> part2_ct(16u, 0xDDu);
+        const auto f1 = static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt | kFileFlagSplitAfter);
+        const auto f2 = static_cast<std::uint16_t>(kFileFlagPassword | kFileFlagSalt | kFileFlagSplitBefore);
+
+        unrarun::test::ScopedTempDir tmp("unrarun_rar4_multisalt_tail");
+        const auto p1 = tmp.path() / "ms.part1.rar";
+        const auto p2 = tmp.path() / "ms.part2.rar";
+        write_rar4_file(p1, make_rar4_volume_part(true, true, f1, 29u, 0x30u, "ms.bin", 16u, 0u, part1_ct, salt1));
+        write_rar4_file(p2, make_rar4_volume_part(false, false, f2, 29u, 0x30u, "ms.bin", 16u, 0u, part2_ct, salt2));
+
+        OpenOptions opts;
+        opts.password = "secret";
+        auto arch = Archive::open(p1, opts);
+        CHECK(arch.has_value());
+        ExtractOptions no_crc;
+        no_crc.verify_checksum = false;
+        const auto out = arch->read_entry(0u, no_crc);
+        CHECK(!out.has_value());
+        CHECK(out.error().code == ErrorCode::CorruptData || out.error().code == ErrorCode::WrongPassword);
+    }
+
+    // REQ-9 RAR4 parity: split-file continuation with mismatched metadata -> CorruptHeader.
+    {
+        const std::array<std::uint8_t, 4> part1_data = {'A', 'B', 'C', 'D'};
+        const std::array<std::uint8_t, 4> part2_data = {'E', 'F', 'G', 'H'};
+        const std::array<std::uint8_t, 8> combined = {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
+        const std::uint32_t combined_crc = crc32_bytes(combined);
+
+        struct MismatchCase {
+            std::uint16_t part2_flags;
+            std::uint8_t part2_ver;
+            std::uint8_t part2_method;
+            std::uint64_t part2_unpacked;
+        };
+        const std::array<MismatchCase, 5> cases = {{
+            {kFileFlagSplitBefore, 29u, 0x30u, 12u},                                      // unpacked_size
+            {static_cast<std::uint16_t>(kFileFlagSplitBefore | kFileFlagSolid), 29u, 0x30u, 8u}, // is_solid
+            {kFileFlagSplitBefore, 29u, 0x31u, 8u},                                       // method
+            {kFileFlagSplitBefore, 20u, 0x30u, 8u},                                       // unpack_version
+            {static_cast<std::uint16_t>(kFileFlagSplitBefore | 0x0020u), 29u, 0x30u, 8u}, // dictionary_size
+        }};
+
+        for (const auto& c : cases) {
+            unrarun::test::ScopedTempDir tmp("unrarun_rar4_split_mismatch");
+            const auto p1 = tmp.path() / "vol.part1.rar";
+            const auto p2 = tmp.path() / "vol.part2.rar";
+            write_rar4_file(
+                p1,
+                make_rar4_volume_part(true, true, kFileFlagSplitAfter, 29u, 0x30u, "split.bin", 8u, 0u, part1_data));
+            write_rar4_file(
+                p2,
+                make_rar4_volume_part(
+                    false, false, c.part2_flags, c.part2_ver, c.part2_method, "split.bin", c.part2_unpacked, combined_crc, part2_data));
+
+            auto arch = Archive::open(p1);
+            CHECK(!arch.has_value());
+            CHECK_EQ(arch.error().code, ErrorCode::CorruptHeader);
+        }
+
+        // Baseline: matching split parts open cleanly and yield combined bytes.
+        {
+            unrarun::test::ScopedTempDir tmp("unrarun_rar4_split_ok");
+            const auto p1 = tmp.path() / "vol.part1.rar";
+            const auto p2 = tmp.path() / "vol.part2.rar";
+            write_rar4_file(
+                p1,
+                make_rar4_volume_part(true, true, kFileFlagSplitAfter, 29u, 0x30u, "split.bin", 8u, 0u, part1_data));
+            write_rar4_file(
+                p2,
+                make_rar4_volume_part(false, false, kFileFlagSplitBefore, 29u, 0x30u, "split.bin", 8u, combined_crc, part2_data));
+
+            auto arch = Archive::open(p1);
+            CHECK(arch.has_value());
+            const auto out = arch->read_entry(0u);
+            CHECK(out.has_value());
+            CHECK_EQ(out->size(), combined.size());
+            CHECK(std::equal(
+                combined.begin(),
+                combined.end(),
+                reinterpret_cast<const std::uint8_t*>(out->data())));
+        }
+    }
 }
 
 UNRARUN_TEST_MAIN()

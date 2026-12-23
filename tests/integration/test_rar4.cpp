@@ -300,16 +300,24 @@ TEST_CASE("rar4_encrypted_members_long_password_and_verify") {
         CHECK_EQ(t.error().code, ErrorCode::PasswordRequired);
     }
 
-    // Wrong passwords on AES-128-CBC LZ archive (including "wrong!" which triggers random PPMd >128 MiB header bytes)
+    // Wrong passwords on AES-128-CBC LZ archive. Without `-hp`, random decrypted bytes can
+    // form a valid 129-256 MiB PPMd header (e.g. "wrong!" on enc.rar), which intentionally
+    // preserves ErrorCode::LimitExceeded under the default 128 MiB PPMd cap (REQ-6).
     for (const std::string_view bad_pw : {kPwMainBad1, kPwMainBad2, std::string_view("x"), std::string_view("wrong!")}) {
         auto arch = Archive::open(rar4_data_dir() / "enc.rar", make_opts(bad_pw));
         CHECK(arch.has_value());
         const auto v = arch->verify_password();
         CHECK(!v.has_value());
-        CHECK_EQ(v.error().code, ErrorCode::WrongPassword);
+        CHECK(v.error().code == ErrorCode::WrongPassword ||
+              (bad_pw == "wrong!" && v.error().code == ErrorCode::LimitExceeded));
         const auto t = arch->test_all();
         CHECK(!t.has_value());
-        CHECK_EQ(t.error().code, ErrorCode::WrongPassword);
+        if (bad_pw == "wrong!") {
+            CHECK(t.error().code == ErrorCode::WrongPassword ||
+                  t.error().code == ErrorCode::LimitExceeded);
+        } else {
+            CHECK_EQ(t.error().code, ErrorCode::WrongPassword);
+        }
     }
 
     // Wrong and right password on encrypted PPMd solid archive

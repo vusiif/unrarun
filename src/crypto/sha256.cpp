@@ -116,6 +116,8 @@ std::array<std::uint8_t, 32> Sha256::finalize_after_64_with_32(
     for (std::size_t i = 0; i < 8; ++i) {
         write_be32_u8(out.data() + i * 4, st[i]);
     }
+    secure_zero(block.data(), block.size());
+    secure_zero(st.data(), sizeof(st));
     return out;
 }
 

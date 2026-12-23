@@ -143,6 +143,9 @@ public:
             return std::size_t{0};
         }
         if (pos_ == len_) {
+            if (eof_) {
+                return std::size_t{0};
+            }
             std::size_t filled = 0;
             while (filled < buf_.size()) {
                 auto got = reader_.read(std::span<std::byte>(
@@ -152,6 +155,7 @@ public:
                     return std::unexpected(got.error());
                 }
                 if (*got == 0u) {
+                    eof_ = true;
                     break;
                 }
                 filled += *got;
@@ -159,15 +163,19 @@ public:
                     break;
                 }
             }
-            const std::size_t whole = filled - (filled % 16u);
-            if (whole == 0u) {
+            if (eof_ && (filled % 16u) != 0u) {
+                return std::unexpected(make_error(
+                    ErrorCode::CorruptData,
+                    "RAR20 encrypted stream has non-block-aligned trailing bytes"));
+            }
+            if (filled == 0u) {
                 return std::size_t{0};
             }
-            if (auto r = dec_.decrypt_inplace(std::span<std::uint8_t>(buf_.data(), whole)); !r) {
+            if (auto r = dec_.decrypt_inplace(std::span<std::uint8_t>(buf_.data(), filled)); !r) {
                 return std::unexpected(r.error());
             }
             pos_ = 0u;
-            len_ = whole;
+            len_ = filled;
         }
         const std::size_t take = std::min(out.size(), len_ - pos_);
         std::memcpy(out.data(), buf_.data() + pos_, take);
@@ -181,6 +189,7 @@ private:
     std::vector<std::uint8_t> buf_;
     std::size_t pos_ = 0;
     std::size_t len_ = 0;
+    bool eof_ = false;
 };
 
 class Aes128SingleSaltSource final : public rar4::Rar4ByteSource {
@@ -208,6 +217,9 @@ public:
             return std::size_t{0};
         }
         if (pos_ == len_) {
+            if (eof_) {
+                return std::size_t{0};
+            }
             std::size_t filled = 0;
             while (filled < buf_.size()) {
                 auto got = reader_.read(std::span<std::byte>(
@@ -217,6 +229,7 @@ public:
                     return std::unexpected(got.error());
                 }
                 if (*got == 0u) {
+                    eof_ = true;
                     break;
                 }
                 filled += *got;
@@ -224,16 +237,20 @@ public:
                     break;
                 }
             }
-            const std::size_t whole = filled - (filled % 16u);
-            if (whole == 0u) {
+            if (eof_ && (filled % 16u) != 0u) {
+                return std::unexpected(make_error(
+                    ErrorCode::CorruptData,
+                    "RAR4 AES-128 encrypted stream has non-block-aligned trailing bytes"));
+            }
+            if (filled == 0u) {
                 return std::size_t{0};
             }
             crypto_->aes128_cbc_decrypt_inplace(
                 key_,
                 iv_,
-                std::span<std::uint8_t>(buf_.data(), whole));
+                std::span<std::uint8_t>(buf_.data(), filled));
             pos_ = 0u;
-            len_ = whole;
+            len_ = filled;
         }
         const std::size_t take = std::min(out.size(), len_ - pos_);
         std::memcpy(out.data(), buf_.data() + pos_, take);
@@ -249,6 +266,7 @@ private:
     std::vector<std::uint8_t> buf_;
     std::size_t pos_ = 0;
     std::size_t len_ = 0;
+    bool eof_ = false;
 };
 
 class Aes128MultiSaltSource final : public rar4::Rar4ByteSource {
@@ -282,11 +300,16 @@ public:
             }
             const DataSlice& sl = slices_[idx_];
             const std::uint64_t left = (sl.size > used_) ? (sl.size - used_) : 0u;
-            if (left < 16u) {
+            if (left == 0u) {
                 ++idx_;
                 used_ = 0u;
                 have_key_ = false;
                 continue;
+            }
+            if ((left % 16u) != 0u) {
+                return std::unexpected(make_error(
+                    ErrorCode::CorruptData,
+                    "RAR4 multi-salt encrypted slice has non-block-aligned trailing bytes"));
             }
             if (!have_key_) {
                 cur_key_ = keys_[idx_].aes_key;
@@ -345,21 +368,12 @@ private:
 
 [[nodiscard]] Error map_encrypted_decode_error(
     bool encrypted,
-    bool has_encrypted_headers,
-    Error err,
-    bool ppmd_mem_limit_hit,
-    const DecodeLimits& limits) {
+    Error err) {
     if (!encrypted) {
         return err;
     }
     if (err.code == ErrorCode::CorruptData ||
         err.code == ErrorCode::ChecksumMismatch) {
-        return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
-    }
-    if (err.code == ErrorCode::LimitExceeded &&
-        !has_encrypted_headers &&
-        ppmd_mem_limit_hit &&
-        limits.max_ppmd_memory_bytes >= (std::size_t{128} << 20)) {
         return make_error(ErrorCode::WrongPassword, "wrong password or corrupt encrypted RAR4 data");
     }
     return err;
@@ -840,9 +854,16 @@ Result<bool> Rar4Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                             ErrorCode::LimitExceeded,
                             "RAR4 split file slice count exceeds DecodeLimits::max_volumes"));
                     }
+                    const std::uint64_t fh_unpacked = fh.is_directory ? std::uint64_t{0} : fh.unpacked_size;
+                    const std::uint64_t fh_dict = fh.is_directory ? std::uint64_t{0} : fh.dictionary_size;
                     if (prev.is_directory != fh.is_directory ||
                         prev.is_link != fh.is_symlink ||
-                        prev.is_encrypted != fh.is_encrypted) {
+                        prev.is_encrypted != fh.is_encrypted ||
+                        prev.is_solid != fh.is_solid ||
+                        prev.unpacked_size != fh_unpacked ||
+                        prev.method != fh.method ||
+                        prev.dictionary_size != fh_dict ||
+                        prev_meta.unpack_version != fh.unpack_version) {
                         return std::unexpected(make_error(
                             ErrorCode::CorruptHeader,
                             "RAR4 split file continuation metadata mismatch"));
@@ -978,19 +999,57 @@ VoidResult Rar4Reader::verify_password(const std::atomic<bool>* cancel_flag) con
             "password required to decrypt RAR4 archive"));
     }
 
-    // Choose the smallest complete non-directory encrypted entry to validate the password.
+    constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+    auto saturating_add = [](std::uint64_t a, std::uint64_t b) noexcept -> std::uint64_t {
+        return (b > kMaxU64 - a) ? kMaxU64 : (a + b);
+    };
+
+    // Choose the complete non-empty encrypted entry with the smallest cumulative solid-prefix
+    // decode cost (preferring chain heads on ties).
     std::size_t probe = entries_.size();
-    std::uint64_t best_size = std::numeric_limits<std::uint64_t>::max();
+    std::size_t best_start = 0u;
+    std::uint64_t best_cost = kMaxU64;
+    bool best_is_chain_head = false;
+    bool skipped_incomplete_chain = false;
+
+    bool has_active_chain = false;
+    std::size_t cur_start = 0u;
+    std::uint64_t cur_cost = 0u;
+    bool cur_incomplete = false;
     for (std::size_t i = 0; i < entries_.size(); ++i) {
         const EntryInfo& e = entries_[i];
-        if (is_non_content_entry(e) || !e.is_encrypted || e.split_before || e.split_after) {
+        if (is_non_content_entry(e)) {
             continue;
         }
-        if (e.unpacked_size == 0u && e.packed_size == 0u) {
+        if (!has_active_chain || !e.is_solid) {
+            cur_start = i;
+            cur_cost = 0u;
+            cur_incomplete = false;
+            has_active_chain = true;
+        }
+        cur_incomplete = cur_incomplete || e.split_before || e.split_after;
+        cur_cost = saturating_add(cur_cost, e.unpacked_size);
+
+        if (!e.is_encrypted || e.split_before || e.split_after) {
             continue;
         }
-        if (e.unpacked_size < best_size) {
-            best_size = e.unpacked_size;
+        // Decoders return immediately for 0-byte output without reading ciphertext.
+        if (e.unpacked_size == 0u) {
+            continue;
+        }
+        if (cur_incomplete) {
+            skipped_incomplete_chain = true;
+            continue;
+        }
+        const bool is_chain_head = (cur_start == i);
+        const bool better =
+            probe == entries_.size() ||
+            cur_cost < best_cost ||
+            (cur_cost == best_cost && is_chain_head && !best_is_chain_head);
+        if (better) {
+            best_cost = cur_cost;
+            best_start = cur_start;
+            best_is_chain_head = is_chain_head;
             probe = i;
         }
     }
@@ -999,14 +1058,17 @@ VoidResult Rar4Reader::verify_password(const std::atomic<bool>* cancel_flag) con
         if (has_encrypted_headers_) {
             return {};
         }
-        const bool has_incomplete = std::any_of(entries_.begin(), entries_.end(), [](const EntryInfo& e) {
-            return e.is_encrypted && (e.split_before || e.split_after);
-        });
+        const bool has_incomplete = skipped_incomplete_chain ||
+            std::any_of(entries_.begin(), entries_.end(), [](const EntryInfo& e) {
+                return e.is_encrypted && (e.split_before || e.split_after);
+            });
         if (has_incomplete) {
             return std::unexpected(make_error(
                 ErrorCode::MissingVolume,
                 "cannot verify RAR4 password because encrypted entry is incomplete"));
         }
+        // Without encrypted headers, RAR4 has no password-verification MAC; empty-output-only
+        // encrypted entries produce zero bytes for CRC verification and cannot prove a wrong password.
         return {};
     }
 
@@ -1014,10 +1076,12 @@ VoidResult Rar4Reader::verify_password(const std::atomic<bool>* cancel_flag) con
     probe_opts.verify_checksum = true;
     probe_opts.cancel_flag = cancel_flag;
 
+    std::uint64_t total_decoded = 0u;
+    const DecodedBudget budget{&total_decoded, nullptr, options_.limits.max_total_unpacked_bytes};
+
     VolumeSet probe_vols = volumes_.clone_for_worker(stream_mutex_, 1u);
     DecoderBundle decoders;
-    const std::size_t start = solid_chain_start(probe);
-    for (std::size_t i = start; i <= probe; ++i) {
+    for (std::size_t i = best_start; i <= probe; ++i) {
         if (is_cancelled(cancel_flag)) {
             return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
         }
@@ -1025,7 +1089,7 @@ VoidResult Rar4Reader::verify_password(const std::atomic<bool>* cancel_flag) con
             continue;
         }
         if (auto r = decode_single_member(
-                probe_vols, i, decoders, nullptr, probe_opts, DecodedBudget{}, cancel_flag);
+                probe_vols, i, decoders, nullptr, probe_opts, budget, cancel_flag);
             !r) {
             return r;
         }
@@ -1210,7 +1274,6 @@ VoidResult Rar4Reader::decode_single_member(
     };
 
     VoidResult dec_res;
-    bool ppmd_mem_limit_hit = false;
     if (entry.method == 0u) {
         dec_res = copy_stored(*source, entry.unpacked_size, options, on_output);
     } else if (meta.unpack_version == 15u) {
@@ -1222,9 +1285,6 @@ VoidResult Rar4Reader::decode_single_member(
     } else if (meta.unpack_version == 29u || meta.unpack_version == 36u) {
         dec_res = decoders.u29.decode(
             *source, entry.unpacked_size, entry.is_solid, options_.limits, options.cancel_flag, on_output);
-        if (!dec_res) {
-            ppmd_mem_limit_hit = decoders.u29.last_error_was_ppmd_memory_limit();
-        }
     } else {
         return std::unexpected(make_error(
             ErrorCode::UnsupportedFeature,
@@ -1234,19 +1294,13 @@ VoidResult Rar4Reader::decode_single_member(
     if (!dec_res) {
         return std::unexpected(map_encrypted_decode_error(
             entry.is_encrypted,
-            has_encrypted_headers_,
-            std::move(dec_res.error()),
-            ppmd_mem_limit_hit,
-            options_.limits));
+            std::move(dec_res.error())));
     }
 
     if (check_crc && crc != *entry.crc32) {
         return std::unexpected(map_encrypted_decode_error(
             entry.is_encrypted,
-            has_encrypted_headers_,
-            make_error(ErrorCode::ChecksumMismatch, "RAR4 CRC32 mismatch for entry: " + entry.name),
-            false,
-            options_.limits));
+            make_error(ErrorCode::ChecksumMismatch, "RAR4 CRC32 mismatch for entry: " + entry.name)));
     }
     return {};
 }

@@ -51,26 +51,36 @@ public:
             return std::size_t{0};
         }
         if (pos_ == len_) {
+            if (eof_) {
+                return std::size_t{0};
+            }
             std::size_t filled = 0;
             while (filled < buf_.size()) {
                 auto got = reader_.read(std::span<std::byte>(buf_.data() + filled, buf_.size() - filled));
                 if (!got) return std::unexpected(got.error());
-                if (*got == 0) break;
+                if (*got == 0) {
+                    eof_ = true;
+                    break;
+                }
                 filled += *got;
                 if ((filled % 16u) == 0u && filled >= 4096u) {
                     break;
                 }
             }
-            const std::size_t whole = filled - (filled % 16u);
-            if (whole == 0) {
+            if ((filled % 16u) != 0u) {
+                return std::unexpected(make_error(
+                    ErrorCode::CorruptData,
+                    "truncated AES-256-CBC ciphertext (not a multiple of 16 bytes)"));
+            }
+            if (filled == 0u) {
                 return std::size_t{0};
             }
             crypto_->aes256_cbc_decrypt_inplace(
                 key_,
                 iv_,
-                std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(buf_.data()), whole));
+                std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(buf_.data()), filled));
             pos_ = 0;
-            len_ = whole;
+            len_ = filled;
         }
         const std::size_t take = std::min(out.size(), len_ - pos_);
         std::memcpy(out.data(), buf_.data() + pos_, take);
@@ -86,6 +96,7 @@ private:
     std::vector<std::byte> buf_;
     std::size_t pos_ = 0;
     std::size_t len_ = 0;
+    bool eof_ = false;
 };
 
 struct ChecksumAccumulator {
@@ -189,6 +200,7 @@ struct ThreadPoolGuard {
 };
 
 inline constexpr std::size_t kSmallCopyBufferLimit = std::size_t{1} << 20; // 1 MiB
+inline constexpr std::size_t kStreamCopyTotalCacheLimit = std::size_t{16} << 20; // 16 MiB
 inline constexpr std::size_t kSmallCopyWriteChunk = std::size_t{64} << 10; // 64 KiB
 inline constexpr std::size_t kMaxFanoutBatch = 8u;
 
@@ -227,6 +239,30 @@ private:
     std::size_t max_bytes_ = 0;
     bool wipe_on_destroy_ = false;
     std::vector<std::byte> buf_;
+};
+
+class TeeSink final : public Sink {
+public:
+    TeeSink(Sink* primary, BoundedBufferSink* secondary) noexcept
+        : primary_(primary), secondary_(secondary) {}
+
+    VoidResult write(std::span<const std::byte> data) override {
+        if (primary_ != nullptr) {
+            if (auto wr = primary_->write(data); !wr) {
+                return wr;
+            }
+        }
+        if (secondary_ != nullptr) {
+            if (auto wr = secondary_->write(data); !wr) {
+                return wr;
+            }
+        }
+        return {};
+    }
+
+private:
+    Sink* primary_ = nullptr;
+    BoundedBufferSink* secondary_ = nullptr;
 };
 
 struct FileCopyTargetGroup {
@@ -507,7 +543,13 @@ Result<bool> Rar5Reader::scan_volume(std::uint32_t vol_idx, std::uint64_t sig_of
                     if (prev.is_directory != parsed->info.is_directory ||
                         prev.is_link != parsed->info.is_link ||
                         prev_meta.is_file_copy != parsed->is_file_copy ||
-                        prev.is_encrypted != parsed->info.is_encrypted) {
+                        prev.is_encrypted != parsed->info.is_encrypted ||
+                        prev.size_unknown != parsed->info.size_unknown ||
+                        prev.unpacked_size != parsed->info.unpacked_size ||
+                        prev.method != parsed->info.method ||
+                        prev.dictionary_size != parsed->info.dictionary_size ||
+                        prev_meta.effective_algo != parsed->effective_algo ||
+                        prev.is_solid != parsed->info.is_solid) {
                         return std::unexpected(make_error(
                             ErrorCode::CorruptHeader,
                             "split file continuation metadata mismatch"));
@@ -868,6 +910,93 @@ VoidResult Rar5Reader::extract_stream(
     std::uint64_t total_decoded = 0;
     const DecodedBudget budget{&total_decoded, nullptr, options_.limits.max_total_unpacked_bytes};
 
+    // Pre-count valid file-copy (-oi) targets so small targets can be cached within a bounded
+    // memory budget instead of re-decoding the same solid chain O(N) times.
+    std::unordered_map<std::size_t, std::size_t> remaining_copy_refs;
+    std::unordered_map<std::size_t, std::size_t> copy_targets;
+    for (std::size_t k = 0; k < n; ++k) {
+        if (!meta_[k].is_file_copy) {
+            continue;
+        }
+        if (auto target_res = resolve_file_copy_target(k); target_res.has_value()) {
+            copy_targets.emplace(k, *target_res);
+            ++remaining_copy_refs[*target_res];
+        }
+    }
+
+    struct CachedTarget {
+        std::unique_ptr<BoundedBufferSink> buf;
+        std::size_t reserved_bytes = 0;
+    };
+    std::unordered_map<std::size_t, CachedTarget> copy_cache;
+    std::size_t cache_used_bytes = 0;
+
+    auto can_cache_target = [&](std::size_t target_idx, std::size_t min_refs) -> bool {
+        const auto ref_it = remaining_copy_refs.find(target_idx);
+        if (ref_it == remaining_copy_refs.end() || ref_it->second < min_refs) {
+            return false;
+        }
+        if (copy_cache.contains(target_idx)) {
+            return false;
+        }
+        const EntryInfo& te = entries_[target_idx];
+        if (te.is_directory || te.is_link || meta_[target_idx].is_file_copy ||
+            te.size_unknown || te.split_before || te.split_after) {
+            return false;
+        }
+        if (te.unpacked_size > static_cast<std::uint64_t>(kSmallCopyBufferLimit)) {
+            return false;
+        }
+        const auto sz = static_cast<std::size_t>(te.unpacked_size);
+        return sz <= kStreamCopyTotalCacheLimit - cache_used_bytes;
+    };
+
+    auto insert_cached_target = [&](std::size_t target_idx, std::unique_ptr<BoundedBufferSink> buf) {
+        const std::size_t sz = buf->data().size();
+        if (sz <= kStreamCopyTotalCacheLimit - cache_used_bytes) {
+            cache_used_bytes += sz;
+            copy_cache.emplace(target_idx, CachedTarget{std::move(buf), sz});
+        }
+    };
+
+    auto release_copy_ref = [&](std::size_t target_idx) {
+        const auto ref_it = remaining_copy_refs.find(target_idx);
+        if (ref_it == remaining_copy_refs.end()) {
+            return;
+        }
+        if (ref_it->second > 0u) {
+            --ref_it->second;
+        }
+        if (ref_it->second == 0u) {
+            const auto cit = copy_cache.find(target_idx);
+            if (cit != copy_cache.end()) {
+                cache_used_bytes -= cit->second.reserved_bytes;
+                copy_cache.erase(cit);
+            }
+            remaining_copy_refs.erase(ref_it);
+        }
+    };
+
+    auto emit_cached_to_sink = [&](std::span<const std::byte> payload, Sink& dst) -> VoidResult {
+        std::size_t off = 0u;
+        while (off < payload.size()) {
+            if (is_cancelled(options.cancel_flag)) {
+                return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+            }
+            const std::size_t take = std::min(kSmallCopyWriteChunk, payload.size() - off);
+            if (!budget.reserve(static_cast<std::uint64_t>(take))) {
+                return std::unexpected(make_error(
+                    ErrorCode::LimitExceeded,
+                    "total decoded bytes exceed DecodeLimits::max_total_unpacked_bytes"));
+            }
+            if (auto wr = dst.write(payload.subspan(off, take)); !wr) {
+                return wr;
+            }
+            off += take;
+        }
+        return {};
+    };
+
     std::size_t i = 0;
     while (i < n) {
         // Identify the full solid chain [chain_start, chain_end).
@@ -898,11 +1027,91 @@ VoidResult Rar5Reader::extract_stream(
 
             const bool has_solid_follower = (j + 1 < chain_end);
             if (sink == nullptr && !has_solid_follower) {
+                if (meta_[j].is_file_copy) {
+                    if (const auto tid_it = copy_targets.find(j); tid_it != copy_targets.end()) {
+                        release_copy_ref(tid_it->second);
+                    }
+                }
                 continue;
             }
 
-            if (auto r = decode_single_member(volumes_, j, decoder, sink, options, budget); !r) {
-                return r;
+            if (meta_[j].is_file_copy) {
+                auto target_res = resolve_file_copy_target(j);
+                if (!target_res) {
+                    return std::unexpected(target_res.error());
+                }
+                const std::size_t target_idx = *target_res;
+                if (sink == nullptr) {
+                    release_copy_ref(target_idx);
+                    continue;
+                }
+
+                if (const auto cit = copy_cache.find(target_idx); cit != copy_cache.end()) {
+                    if (auto er = emit_cached_to_sink(cit->second.buf->data(), *sink); !er) {
+                        return er;
+                    }
+                    release_copy_ref(target_idx);
+                    if (on_end) {
+                        if (auto er = on_end(j, e); !er) return er;
+                    }
+                    continue;
+                }
+
+                // Cache miss: decode the target's solid chain once up to target_idx, opportunistically
+                // caching any small referenced members encountered along the way without double-charging
+                // predecessors against max_total_unpacked_bytes.
+                const std::size_t t_start = solid_chain_start(target_idx);
+                Rar5Decoder copy_decoder;
+                copy_decoder.set_group_output_hint(solid_chain_output_size(t_start, target_idx));
+                for (std::size_t m_idx = t_start; m_idx <= target_idx; ++m_idx) {
+                    if (is_cancelled(options.cancel_flag)) {
+                        return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                    }
+                    const EntryInfo& m_entry = entries_[m_idx];
+                    if (m_entry.is_directory || m_entry.is_link || meta_[m_idx].is_file_copy) {
+                        continue;
+                    }
+                    const bool is_target = (m_idx == target_idx);
+                    const bool want_cache = can_cache_target(m_idx, is_target ? 2u : 1u);
+                    if (want_cache) {
+                        auto cache_buf = std::make_unique<BoundedBufferSink>(
+                            static_cast<std::size_t>(m_entry.unpacked_size), m_entry.is_encrypted);
+                        TeeSink tee(is_target ? sink : nullptr, cache_buf.get());
+                        if (auto dr = decode_single_member(
+                                volumes_, m_idx, copy_decoder, &tee, options, budget,
+                                /*external_cancel=*/nullptr, /*charge_budget=*/is_target);
+                            !dr) {
+                            return dr;
+                        }
+                        insert_cached_target(m_idx, std::move(cache_buf));
+                    } else {
+                        if (auto dr = decode_single_member(
+                                volumes_, m_idx, copy_decoder, is_target ? sink : nullptr, options, budget,
+                                /*external_cancel=*/nullptr, /*charge_budget=*/is_target);
+                            !dr) {
+                            return dr;
+                        }
+                    }
+                }
+                release_copy_ref(target_idx);
+                if (on_end) {
+                    if (auto er = on_end(j, e); !er) return er;
+                }
+                continue;
+            }
+
+            if (can_cache_target(j, 1u)) {
+                auto cache_buf = std::make_unique<BoundedBufferSink>(
+                    static_cast<std::size_t>(e.unpacked_size), e.is_encrypted);
+                TeeSink tee(sink, cache_buf.get());
+                if (auto r = decode_single_member(volumes_, j, decoder, &tee, options, budget); !r) {
+                    return r;
+                }
+                insert_cached_target(j, std::move(cache_buf));
+            } else {
+                if (auto r = decode_single_member(volumes_, j, decoder, sink, options, budget); !r) {
+                    return r;
+                }
             }
             if (sink != nullptr && on_end) {
                 if (auto er = on_end(j, e); !er) return er;
@@ -917,6 +1126,13 @@ VoidResult Rar5Reader::extract_stream(
 VoidResult Rar5Reader::extract_parallel(
     const ParallelBeginCallback& on_begin,
     const ExtractOptions& options) {
+    return extract_parallel(on_begin, options, {});
+}
+
+VoidResult Rar5Reader::extract_parallel(
+    const ParallelBeginCallback& on_begin,
+    const ExtractOptions& options,
+    const OpenExtractedTargetCallback& open_extracted_target) {
     const std::atomic<bool>* external_cancel = options.cancel_flag;
     if (is_cancelled(external_cancel)) {
         return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
@@ -1173,6 +1389,165 @@ VoidResult Rar5Reader::extract_parallel(
         states.reserve(group.targets.size());
         for (const auto& t : group.targets) {
             states.push_back(TargetState{&t, 0u});
+        }
+
+        auto try_copy_from_extracted = [&](const FileCopyTargetGroup& target) -> Result<bool> {
+            if (!open_extracted_target) {
+                return false;
+            }
+            const EntryInfo& target_entry = entries_[target.target_idx];
+            const EntryMeta& target_meta = meta_[target.target_idx];
+            auto stream_res = open_extracted_target(target.target_idx, target_entry);
+            if (!stream_res) {
+                return std::unexpected(stream_res.error());
+            }
+            if (!*stream_res) {
+                return false;
+            }
+            std::unique_ptr<SeekableStream> src = std::move(*stream_res);
+            auto size_res = src->size();
+            if (!size_res) {
+                return std::unexpected(size_res.error());
+            }
+            if (!target_entry.size_unknown && *size_res != target_entry.unpacked_size) {
+                return std::unexpected(make_error(
+                    ErrorCode::CorruptData,
+                    "extracted target file size mismatch: " + target_entry.name));
+            }
+
+            std::optional<Rar5DerivedKeys> keys;
+            if (run_opts.verify_checksum && target_entry.is_encrypted &&
+                target_meta.encrypt.has_value() && target_meta.encrypt->tweaked_checksums) {
+                auto k = resolve_keys(*target_meta.encrypt);
+                if (!k) {
+                    return std::unexpected(k.error());
+                }
+                keys = *k;
+            }
+
+            const std::size_t buf_cap =
+                (!target_entry.size_unknown && target_entry.unpacked_size > 0u)
+                    ? static_cast<std::size_t>(std::min<std::uint64_t>(
+                          target_entry.unpacked_size, static_cast<std::uint64_t>(kSmallCopyWriteChunk)))
+                    : kSmallCopyWriteChunk;
+            std::vector<std::byte> io_buf(buf_cap);
+            struct WipeGuard {
+                std::vector<std::byte>& buf;
+                bool wipe = false;
+                ~WipeGuard() noexcept {
+                    if (wipe && !buf.empty()) {
+                        secure_zero(buf.data(), buf.size());
+                    }
+                }
+            } wipe_guard{io_buf, target_entry.is_encrypted};
+
+            for (const std::size_t copy_idx : target.copy_indices) {
+                if (check_cancel()) {
+                    return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                }
+                LeaseGuard guard;
+                if (on_begin) {
+                    auto begin_res = on_begin(copy_idx, entries_[copy_idx]);
+                    if (!begin_res) {
+                        return std::unexpected(begin_res.error());
+                    }
+                    guard.lease = std::move(*begin_res);
+                }
+                if (check_cancel()) {
+                    return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                }
+                if (!guard.lease.has_value()) {
+                    continue;
+                }
+                Sink* sink = guard.lease->sink.get();
+                if (sink != nullptr) {
+                    if (auto sr = src->seek(0u); !sr) {
+                        return std::unexpected(sr.error());
+                    }
+                    ChecksumAccumulator check;
+                    if (run_opts.verify_checksum) {
+                        check.init(*crypto_, target_entry);
+                    }
+                    std::uint64_t total_read = 0u;
+                    while (true) {
+                        if (check_cancel()) {
+                            return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                        }
+                        auto got = src->read(io_buf);
+                        if (!got) {
+                            return std::unexpected(got.error());
+                        }
+                        if (*got == 0u) {
+                            break;
+                        }
+                        const auto chunk_len = static_cast<std::uint64_t>(*got);
+                        if (total_read > std::numeric_limits<std::uint64_t>::max() - chunk_len) {
+                            return std::unexpected(make_error(
+                                ErrorCode::CorruptData,
+                                "extracted target file size overflow: " + target_entry.name));
+                        }
+                        total_read += chunk_len;
+                        if (!target_entry.size_unknown && total_read > target_entry.unpacked_size) {
+                            return std::unexpected(make_error(
+                                ErrorCode::CorruptData,
+                                "extracted target file grew during copy: " + target_entry.name));
+                        }
+                        if (!budget.reserve(chunk_len)) {
+                            return std::unexpected(make_error(
+                                ErrorCode::LimitExceeded,
+                                "total decoded bytes exceed DecodeLimits::max_total_unpacked_bytes"));
+                        }
+                        const std::span<const std::byte> chunk(io_buf.data(), *got);
+                        if (run_opts.verify_checksum) {
+                            check.update(chunk);
+                        }
+                        if (auto wr = sink->write(chunk); !wr) {
+                            return std::unexpected(wr.error());
+                        }
+                    }
+                    if (!target_entry.size_unknown && total_read != target_entry.unpacked_size) {
+                        return std::unexpected(make_error(
+                            ErrorCode::CorruptData,
+                            "extracted target file truncated during copy: " + target_entry.name));
+                    }
+                    if (run_opts.verify_checksum &&
+                        !check.verify(
+                            target_entry,
+                            target_meta.encrypt ? &*target_meta.encrypt : nullptr,
+                            keys ? &*keys : nullptr)) {
+                        return std::unexpected(map_encrypted_decode_error(
+                            target_meta.encrypt ? &*target_meta.encrypt : nullptr,
+                            make_error(
+                                ErrorCode::ChecksumMismatch,
+                                "checksum mismatch while copying target: " + target_entry.name)));
+                    }
+                }
+                if (check_cancel()) {
+                    return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                }
+                if (guard.lease->commit) {
+                    if (auto cr = guard.lease->commit(); !cr) {
+                        return std::unexpected(cr.error());
+                    }
+                }
+                guard.committed = true;
+            }
+            return true;
+        };
+
+        if (open_extracted_target) {
+            for (auto& st : states) {
+                if (check_cancel()) {
+                    return std::unexpected(make_error(ErrorCode::Cancelled, "operation cancelled"));
+                }
+                auto reused = try_copy_from_extracted(*st.target);
+                if (!reused) {
+                    return std::unexpected(reused.error());
+                }
+                if (*reused) {
+                    st.next_copy = st.target->copy_indices.size();
+                }
+            }
         }
 
         std::size_t pass = 0u;

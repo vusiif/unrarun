@@ -31,6 +31,9 @@ struct DecodeLimits {
     /// Maximum queued filters per entry.
     std::size_t max_queued_filters = 8192;
     /// Maximum memory allowed for RAR3/4 PPMd var.H sub-allocator arena in bytes (default 128 MiB).
+    /// Note: RAR4 encrypted archives without `-hp` have no header MAC, so both legitimate
+    /// 129-256 MiB PPMd streams under the default cap and wrong passwords that decode to
+    /// random 129-256 MiB PPMd header bytes report `ErrorCode::LimitExceeded`.
     std::size_t max_ppmd_memory_bytes = std::size_t{128} << 20;
     /// Maximum archive entry path byte length for safe extraction.
     std::size_t max_path_bytes = 4096;

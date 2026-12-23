@@ -4,6 +4,7 @@
 #include "core/endian.hpp"
 #include "core/safe_path.hpp"
 #include "crypto/crc32.hpp"
+#include "crypto/crypto_backend.hpp"
 #include "format/rar5/decoder.hpp"
 
 #include <unrarun/unrarun.hpp>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <random>
@@ -290,6 +292,97 @@ void append_file_copy(
     body.insert(body.end(), extra_area.begin(), extra_area.end());
 
     append_rar5_block(archive, body);
+}
+
+void write_bytes_file(const std::filesystem::path& path, std::span<const std::byte> data) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    CHECK(static_cast<bool>(ofs));
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    CHECK(static_cast<bool>(ofs));
+}
+
+void append_encrypted_stored_file(
+    std::vector<std::byte>& archive,
+    std::string_view name,
+    std::span<const std::byte> ciphertext,
+    std::uint64_t unpacked_size,
+    std::uint8_t kdf_log,
+    std::span<const std::uint8_t, 16> salt,
+    std::span<const std::uint8_t, 16> iv,
+    std::optional<std::span<const std::uint8_t, 12>> password_check = std::nullopt) {
+    std::vector<std::byte> extra_rec;
+    append_vint(extra_rec, 1); // EXTRA_CRYPT
+    append_vint(extra_rec, 0); // version 0
+    append_vint(extra_rec, password_check.has_value() ? 0x01u : 0x00u);
+    extra_rec.push_back(static_cast<std::byte>(kdf_log));
+    for (std::uint8_t b : salt) extra_rec.push_back(static_cast<std::byte>(b));
+    for (std::uint8_t b : iv) extra_rec.push_back(static_cast<std::byte>(b));
+    if (password_check.has_value()) {
+        for (std::uint8_t b : *password_check) extra_rec.push_back(static_cast<std::byte>(b));
+    }
+
+    std::vector<std::byte> extra_area;
+    append_vint(extra_area, extra_rec.size());
+    extra_area.insert(extra_area.end(), extra_rec.begin(), extra_rec.end());
+
+    std::vector<std::byte> body;
+    append_vint(body, 2); // kRar5HeaderFile
+    append_vint(body, 0x03); // extra area + data area
+    append_vint(body, extra_area.size());
+    append_vint(body, ciphertext.size());
+    append_vint(body, 0x04); // CRC32 present
+    append_vint(body, unpacked_size);
+    append_vint(body, 0); // attributes
+    append_le32(body, 0u); // placeholder CRC32
+    append_vint(body, 0); // comp_info (store)
+    append_vint(body, 0); // host_os
+    append_vint(body, name.size());
+    for (char c : name) body.push_back(static_cast<std::byte>(c));
+    body.insert(body.end(), extra_area.begin(), extra_area.end());
+
+    append_rar5_block(archive, body);
+    archive.insert(archive.end(), ciphertext.begin(), ciphertext.end());
+}
+
+std::vector<std::byte> make_rar5_volume_part(
+    bool is_first,
+    bool has_next,
+    std::string_view file_name,
+    std::span<const std::byte> payload,
+    std::uint64_t unpacked_size,
+    std::uint64_t comp_info,
+    bool split_before,
+    bool split_after,
+    std::uint32_t crc32) {
+    auto buf = make_rar5_prefix();
+
+    std::vector<std::byte> main_body;
+    append_vint(main_body, 1);
+    append_vint(main_body, 0);
+    const std::uint64_t aflags = 0x01u | (is_first ? 0u : 0x02u);
+    append_vint(main_body, aflags);
+    if (!is_first) {
+        append_vint(main_body, 1u);
+    }
+    append_rar5_block(buf, main_body);
+
+    const std::uint64_t split_flags = (split_before ? 0x08u : 0u) | (split_after ? 0x10u : 0u);
+    append_stored_file(
+        buf,
+        file_name,
+        payload,
+        unpacked_size,
+        comp_info,
+        crc32,
+        std::nullopt,
+        split_flags);
+
+    std::vector<std::byte> end_body;
+    append_vint(end_body, 5);
+    append_vint(end_body, 0);
+    append_vint(end_body, has_next ? 0x01u : 0u);
+    append_rar5_block(buf, end_body);
+    return buf;
 }
 
 } // namespace
@@ -585,9 +678,14 @@ TEST_CASE("mutation_fuzzer_truncations_and_bitflips_under_ubsan") {
     }};
 
     std::mt19937 rng(0xC0FFEE23u);
+    std::size_t ran_seeds = 0u;
 
     for (const auto& [seed_path, pw] : seeds) {
-        if (!std::filesystem::exists(seed_path)) continue;
+        if (!std::filesystem::exists(seed_path)) {
+            std::cout << "[NOTE] missing mutation seed fixture: " << seed_path.string() << "\n";
+            continue;
+        }
+        ++ran_seeds;
         const auto orig = unrarun::test::read_file_bytes(seed_path);
 
         OpenOptions opts;
@@ -628,6 +726,10 @@ TEST_CASE("mutation_fuzzer_truncations_and_bitflips_under_ubsan") {
                 (void)arch->test_all();
             }
         }
+    }
+
+    if (ran_seeds == 0u) {
+        SKIP("no mutation seed fixtures found under third_party/rarchive/tests/data/generated");
     }
 }
 
@@ -1047,6 +1149,260 @@ TEST_CASE("read_entry_respects_unpacked_limits_without_overreserving") {
         auto res = arch->read_entry(0);
         CHECK(!res.has_value());
         CHECK_EQ(res.error().code, ErrorCode::LimitExceeded);
+    }
+}
+
+TEST_CASE("rar5_truncated_encrypted_tail_and_split_continuation_mismatch") {
+    // REQ-8: Non-16-byte-aligned encrypted tail must fail with CorruptData (never silently truncate).
+    {
+        const std::string_view pw = "tail-pw";
+        constexpr std::uint8_t kKdfLog = 4u;
+        const std::array<std::uint8_t, 16> salt = {
+            0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u,
+            0x18u, 0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x1Fu,
+        };
+        const std::array<std::uint8_t, 16> iv = {
+            0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x27u,
+            0x28u, 0x29u, 0x2Au, 0x2Bu, 0x2Cu, 0x2Du, 0x2Eu, 0x2Fu,
+        };
+        const auto pw_u8 = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(pw.data()), pw.size());
+        const auto derived = default_crypto_backend().derive_rar5_keys(pw_u8, salt, kKdfLog, 20u);
+        CHECK(derived.has_value());
+
+        const auto chk_hash = default_crypto_backend().sha256(derived->password_check);
+        std::array<std::uint8_t, 12> pw_check{};
+        std::memcpy(pw_check.data(), derived->password_check.data(), 8u);
+        std::memcpy(pw_check.data() + 8u, chk_hash.data(), 4u);
+
+        // 20 bytes = 1 full AES-256 block + 4 trailing unaligned bytes, unpacked_size = 16.
+        std::vector<std::byte> ciphertext(20u, std::byte{0xAB});
+        auto buf = make_rar5_prefix();
+        append_main_header(buf);
+        append_encrypted_stored_file(
+            buf,
+            "trunc_enc.bin",
+            ciphertext,
+            16u,
+            kKdfLog,
+            salt,
+            iv,
+            std::span<const std::uint8_t, 12>(pw_check));
+        append_end_header(buf);
+
+        OpenOptions opts;
+        opts.password = std::string(pw);
+        auto arch = Archive::open(std::make_shared<MemoryStream>(std::move(buf)), opts);
+        CHECK(arch.has_value());
+
+        ExtractOptions no_crc;
+        no_crc.verify_checksum = false;
+        auto res_no_crc = arch->read_entry(0u, no_crc);
+        CHECK(!res_no_crc.has_value());
+        CHECK_EQ(res_no_crc.error().code, ErrorCode::CorruptData);
+
+        ExtractOptions with_crc;
+        with_crc.verify_checksum = true;
+        auto res_crc = arch->read_entry(0u, with_crc);
+        CHECK(!res_crc.has_value());
+        CHECK_EQ(res_crc.error().code, ErrorCode::CorruptData);
+    }
+
+    // REQ-9: Multi-volume RAR5 split-file continuation with mismatched metadata -> CorruptHeader.
+    {
+        const std::array<std::byte, 4> part1_data = {std::byte{'A'}, std::byte{'B'}, std::byte{'C'}, std::byte{'D'}};
+        const std::array<std::byte, 4> part2_data = {std::byte{'E'}, std::byte{'F'}, std::byte{'G'}, std::byte{'H'}};
+        const std::array<std::byte, 8> combined = {
+            std::byte{'A'}, std::byte{'B'}, std::byte{'C'}, std::byte{'D'},
+            std::byte{'E'}, std::byte{'F'}, std::byte{'G'}, std::byte{'H'},
+        };
+        const std::uint32_t combined_crc = crc32_bytes(combined);
+
+        struct MismatchCase {
+            std::uint64_t part2_unpacked;
+            std::uint64_t part2_comp_info;
+        };
+        const std::array<MismatchCase, 4> cases = {{
+            {12u, 0u},                   // mismatched unpacked_size (8 vs 12)
+            {8u, 0x80u},                 // mismatched method (0 vs 1)
+            {8u, std::uint64_t{1} << 10}, // mismatched dictionary_size (128 KiB vs 256 KiB)
+            {8u, 0x40u},                 // mismatched is_solid (false vs true)
+        }};
+
+        for (std::size_t idx = 0u; idx < cases.size(); ++idx) {
+            unrarun::test::ScopedTempDir tmp("unrarun_rar5_split_mismatch");
+            const auto p1 = tmp.path() / "vol.part1.rar";
+            const auto p2 = tmp.path() / "vol.part2.rar";
+            write_bytes_file(
+                p1,
+                make_rar5_volume_part(true, true, "split.bin", part1_data, 8u, 0u, false, true, 0u));
+            write_bytes_file(
+                p2,
+                make_rar5_volume_part(
+                    false,
+                    false,
+                    "split.bin",
+                    part2_data,
+                    cases[idx].part2_unpacked,
+                    cases[idx].part2_comp_info,
+                    true,
+                    false,
+                    combined_crc));
+
+            auto arch = Archive::open(p1);
+            CHECK(!arch.has_value());
+            CHECK_EQ(arch.error().code, ErrorCode::CorruptHeader);
+        }
+
+        // Baseline: matching split parts open cleanly and yield combined bytes.
+        {
+            unrarun::test::ScopedTempDir tmp("unrarun_rar5_split_ok");
+            const auto p1 = tmp.path() / "vol.part1.rar";
+            const auto p2 = tmp.path() / "vol.part2.rar";
+            write_bytes_file(
+                p1,
+                make_rar5_volume_part(true, true, "split.bin", part1_data, 8u, 0u, false, true, 0u));
+            write_bytes_file(
+                p2,
+                make_rar5_volume_part(false, false, "split.bin", part2_data, 8u, 0u, true, false, combined_crc));
+
+            auto arch = Archive::open(p1);
+            CHECK(arch.has_value());
+            auto out = arch->read_entry(0u);
+            CHECK(out.has_value());
+            CHECK_EQ(out->size(), combined.size());
+            CHECK(std::equal(combined.begin(), combined.end(), out->begin()));
+        }
+    }
+}
+
+TEST_CASE("rar5_oi_solid_chain_stream_and_extract_all_phase1_reuse") {
+    constexpr std::size_t kSmallCopies = 3u;
+    constexpr std::size_t kBigCopies = 10u; // > kMaxFanoutBatch (8)
+
+    std::vector<std::byte> pred(4096u, std::byte{0x12});
+    std::vector<std::byte> small_target(1024u, std::byte{0x34});
+    std::vector<std::byte> big_target((std::size_t{1} << 20) + 8192u);
+    for (std::size_t i = 0u; i < big_target.size(); ++i) {
+        big_target[i] = static_cast<std::byte>((i * 131u + 17u) & 0xFFu);
+    }
+
+    auto buf = make_rar5_prefix();
+    append_main_header(buf, 0x04u); // solid archive flag
+    append_stored_file(buf, "pred.bin", pred, UINT64_MAX, 0x00u);
+    append_stored_file(buf, "small_target.bin", small_target, UINT64_MAX, 0x40u);
+    for (std::size_t i = 0u; i < kSmallCopies; ++i) {
+        append_file_copy(buf, "small_copy_" + std::to_string(i) + ".bin", "small_target.bin", small_target.size());
+    }
+    append_stored_file(buf, "big_target.bin", big_target, UINT64_MAX, 0x40u);
+    for (std::size_t i = 0u; i < kBigCopies; ++i) {
+        append_file_copy(buf, "big_copy_" + std::to_string(i) + ".bin", "big_target.bin", big_target.size());
+    }
+    append_end_header(buf);
+
+    const std::uint64_t exact_total =
+        static_cast<std::uint64_t>(pred.size()) +
+        static_cast<std::uint64_t>(1u + kSmallCopies) * static_cast<std::uint64_t>(small_target.size()) +
+        static_cast<std::uint64_t>(1u + kBigCopies) * static_cast<std::uint64_t>(big_target.size());
+    const std::size_t total_entries = 1u + (1u + kSmallCopies) + (1u + kBigCopies);
+
+    struct HashSink final : Sink {
+        std::uint32_t crc = 0u;
+        std::uint64_t bytes = 0u;
+        VoidResult write(std::span<const std::byte> data) override {
+            crc = crc32_update(crc, data);
+            bytes += static_cast<std::uint64_t>(data.size());
+            return {};
+        }
+    };
+
+    const std::uint32_t pred_crc = crc32_bytes(pred);
+    const std::uint32_t small_crc = crc32_bytes(small_target);
+    const std::uint32_t big_crc = crc32_bytes(big_target);
+
+    // 1. extract_stream(): exact budget verifies every entry byte-count and CRC32.
+    {
+        OpenOptions ok_opts;
+        ok_opts.limits.max_total_unpacked_bytes = exact_total;
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf), ok_opts);
+        CHECK(arch.has_value());
+        CHECK_EQ(arch->entries().size(), total_entries);
+
+        std::vector<HashSink> sinks(total_entries);
+        std::size_t ended = 0u;
+        auto st = arch->extract_stream(
+            [&](std::size_t idx, const EntryInfo&) -> Result<Sink*> {
+                return &sinks[idx];
+            },
+            [&](std::size_t, const EntryInfo&) -> VoidResult {
+                ++ended;
+                return {};
+            });
+        CHECK(st.has_value());
+        CHECK_EQ(ended, total_entries);
+        CHECK_EQ(sinks[0].bytes, pred.size());
+        CHECK_EQ(sinks[0].crc, pred_crc);
+        for (std::size_t idx = 1u; idx <= 1u + kSmallCopies; ++idx) {
+            CHECK_EQ(sinks[idx].bytes, small_target.size());
+            CHECK_EQ(sinks[idx].crc, small_crc);
+        }
+        for (std::size_t idx = 2u + kSmallCopies; idx < total_entries; ++idx) {
+            CHECK_EQ(sinks[idx].bytes, big_target.size());
+            CHECK_EQ(sinks[idx].crc, big_crc);
+        }
+    }
+
+    // 2. extract_stream(): (exact_total - 1) fails with LimitExceeded.
+    {
+        OpenOptions tight_opts;
+        tight_opts.limits.max_total_unpacked_bytes = exact_total - 1u;
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf), tight_opts);
+        CHECK(arch.has_value());
+        HashSink sink;
+        auto st = arch->extract_stream(
+            [&](std::size_t, const EntryInfo&) -> Result<Sink*> {
+                sink.crc = 0u;
+                sink.bytes = 0u;
+                return &sink;
+            });
+        CHECK(!st.has_value());
+        CHECK_EQ(st.error().code, ErrorCode::LimitExceeded);
+    }
+
+    // 3. extract_all(threads=4): exercises Phase 1 disk-reuse hook on >1 MiB target with >8 copies.
+    {
+        unrarun::test::ScopedTempDir tmp("unrarun_oi_reuse_ok");
+        OpenOptions ok_opts;
+        ok_opts.limits.max_total_unpacked_bytes = exact_total;
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf), ok_opts);
+        CHECK(arch.has_value());
+        ExtractOptions ex_opts;
+        ex_opts.threads = 4u;
+        CHECK(arch->extract_all(tmp.path(), ex_opts).has_value());
+
+        CHECK(unrarun::test::read_file_bytes(tmp.path() / "pred.bin") == pred);
+        CHECK(unrarun::test::read_file_bytes(tmp.path() / "small_target.bin") == small_target);
+        for (std::size_t i = 0u; i < kSmallCopies; ++i) {
+            CHECK(unrarun::test::read_file_bytes(tmp.path() / ("small_copy_" + std::to_string(i) + ".bin")) == small_target);
+        }
+        CHECK(unrarun::test::read_file_bytes(tmp.path() / "big_target.bin") == big_target);
+        for (std::size_t i = 0u; i < kBigCopies; ++i) {
+            CHECK(unrarun::test::read_file_bytes(tmp.path() / ("big_copy_" + std::to_string(i) + ".bin")) == big_target);
+        }
+    }
+
+    // 4. extract_all(threads=4): (exact_total - 1) fails with LimitExceeded.
+    {
+        unrarun::test::ScopedTempDir tmp("unrarun_oi_reuse_tight");
+        OpenOptions tight_opts;
+        tight_opts.limits.max_total_unpacked_bytes = exact_total - 1u;
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf), tight_opts);
+        CHECK(arch.has_value());
+        ExtractOptions ex_opts;
+        ex_opts.threads = 4u;
+        auto ex = arch->extract_all(tmp.path(), ex_opts);
+        CHECK(!ex.has_value());
+        CHECK_EQ(ex.error().code, ErrorCode::LimitExceeded);
     }
 }
 
