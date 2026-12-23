@@ -6,6 +6,7 @@
 #include <unrarun/options.hpp>
 #include <unrarun/stream.hpp>
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -54,8 +55,9 @@ public:
     [[nodiscard]] bool has_encrypted_headers() const noexcept;
     [[nodiscard]] bool needs_password() const noexcept;
 
-    /// Checks password validity against stored header/member check values without decompressing.
-    [[nodiscard]] VoidResult verify_password() const;
+    /// Checks password validity against stored header/member check values (or probes a minimal
+    /// encrypted member when no password check value is present).
+    [[nodiscard]] VoidResult verify_password(const std::atomic<bool>* cancel_flag = nullptr) const;
 
     /// Decompresses a single entry into memory.
     [[nodiscard]] Result<std::vector<std::byte>> read_entry(

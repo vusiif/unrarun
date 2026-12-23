@@ -9,7 +9,6 @@
 #include <smmintrin.h>
 #include <wmmintrin.h>
 
-#include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -57,7 +56,7 @@ inline __m128i aes256_expand_odd(__m128i k1, __m128i k0_next) noexcept {
 
 template <std::size_t Rounds>
 inline void aes_cbc_decrypt_inplace_impl(
-    const std::array<__m128i, Rounds + 1u>& dec_rk,
+    const __m128i (&dec_rk)[Rounds + 1u],
     std::span<std::uint8_t, 16> iv_inout,
     std::span<std::uint8_t> blocks_inout) noexcept {
     assert((blocks_inout.size() % 16u) == 0u);
@@ -134,7 +133,7 @@ void aes128_cbc_decrypt_inplace_aesni(
         return;
     }
 
-    std::array<__m128i, 11> enc_rk{};
+    __m128i enc_rk[11]{};
     enc_rk[0] = loadu_128(key.data());
     enc_rk[1] = aes128_expand_step<0x01>(enc_rk[0]);
     enc_rk[2] = aes128_expand_step<0x02>(enc_rk[1]);
@@ -147,7 +146,7 @@ void aes128_cbc_decrypt_inplace_aesni(
     enc_rk[9] = aes128_expand_step<0x1B>(enc_rk[8]);
     enc_rk[10] = aes128_expand_step<0x36>(enc_rk[9]);
 
-    std::array<__m128i, 11> dec_rk{};
+    __m128i dec_rk[11]{};
     dec_rk[0] = enc_rk[10];
     for (std::size_t r = 1u; r < 10u; ++r) {
         dec_rk[r] = _mm_aesimc_si128(enc_rk[10u - r]);
@@ -156,8 +155,8 @@ void aes128_cbc_decrypt_inplace_aesni(
 
     aes_cbc_decrypt_inplace_impl<10u>(dec_rk, iv_inout, blocks_inout);
 
-    secure_zero(enc_rk.data(), sizeof(enc_rk));
-    secure_zero(dec_rk.data(), sizeof(dec_rk));
+    secure_zero(enc_rk, sizeof(enc_rk));
+    secure_zero(dec_rk, sizeof(dec_rk));
 }
 
 void aes256_cbc_decrypt_inplace_aesni(
@@ -169,7 +168,7 @@ void aes256_cbc_decrypt_inplace_aesni(
         return;
     }
 
-    std::array<__m128i, 15> enc_rk{};
+    __m128i enc_rk[15]{};
     enc_rk[0] = loadu_128(key.data() + 0u);
     enc_rk[1] = loadu_128(key.data() + 16u);
     enc_rk[2] = aes256_expand_even<0x01>(enc_rk[0], enc_rk[1]);
@@ -186,7 +185,7 @@ void aes256_cbc_decrypt_inplace_aesni(
     enc_rk[13] = aes256_expand_odd(enc_rk[11], enc_rk[12]);
     enc_rk[14] = aes256_expand_even<0x40>(enc_rk[12], enc_rk[13]);
 
-    std::array<__m128i, 15> dec_rk{};
+    __m128i dec_rk[15]{};
     dec_rk[0] = enc_rk[14];
     for (std::size_t r = 1u; r < 14u; ++r) {
         dec_rk[r] = _mm_aesimc_si128(enc_rk[14u - r]);
@@ -195,8 +194,8 @@ void aes256_cbc_decrypt_inplace_aesni(
 
     aes_cbc_decrypt_inplace_impl<14u>(dec_rk, iv_inout, blocks_inout);
 
-    secure_zero(enc_rk.data(), sizeof(enc_rk));
-    secure_zero(dec_rk.data(), sizeof(dec_rk));
+    secure_zero(enc_rk, sizeof(enc_rk));
+    secure_zero(dec_rk, sizeof(dec_rk));
 }
 
 } // namespace unrarun::detail

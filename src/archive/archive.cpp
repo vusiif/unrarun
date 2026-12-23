@@ -1439,11 +1439,11 @@ bool Archive::needs_password() const noexcept {
     return reader_->needs_password();
 }
 
-VoidResult Archive::verify_password() const {
+VoidResult Archive::verify_password(const std::atomic<bool>* cancel_flag) const {
     if (!reader_) {
         return std::unexpected(moved_from_error());
     }
-    return reader_->verify_password();
+    return reader_->verify_password(cancel_flag);
 }
 
 Result<std::vector<std::byte>> Archive::read_entry(std::size_t index, const ExtractOptions& options) {

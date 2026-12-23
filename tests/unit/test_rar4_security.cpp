@@ -1343,6 +1343,19 @@ TEST_CASE("rar4_verify_password_skips_zero_byte_and_enforces_total_budget") {
         auto ok_reader = Rar4Reader::open_stream(stream, 0u, ok_opts, crypto);
         CHECK(ok_reader.has_value());
         CHECK((*ok_reader)->verify_password().has_value());
+
+        // Public Archive::verify_password(cancel_flag) honors pre-cancelled flag.
+        auto pub_arch = Archive::open(stream, ok_opts);
+        CHECK(pub_arch.has_value());
+        std::atomic<bool> cancel{true};
+        const auto cancelled = pub_arch->verify_password(&cancel);
+        CHECK(!cancelled.has_value());
+        CHECK_EQ(cancelled.error().code, ErrorCode::Cancelled);
+        cancel.store(false, std::memory_order_relaxed);
+        // Archive::open uses real AES-128-CBC (not XorTestCryptoBackend), so uncanceled probe runs and rejects ciphertext.
+        const auto uncanceled = pub_arch->verify_password(&cancel);
+        CHECK(!uncanceled.has_value());
+        CHECK_EQ(uncanceled.error().code, ErrorCode::WrongPassword);
     }
 
     // REQ-5: Solid chain where a 1-byte encrypted entry sits behind a 64-byte encrypted lead entry.

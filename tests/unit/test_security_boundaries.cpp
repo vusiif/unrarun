@@ -1406,4 +1406,74 @@ TEST_CASE("rar5_oi_solid_chain_stream_and_extract_all_phase1_reuse") {
     }
 }
 
+TEST_CASE("archive_verify_password_honors_cancel_flag_without_password_check") {
+    class MidReadCancelStream final : public SeekableStream {
+    public:
+        MidReadCancelStream(std::vector<std::byte> bytes, std::atomic<bool>& cancel)
+            : inner_(std::move(bytes)), cancel_(cancel) {}
+
+        void arm() noexcept { armed_.store(true, std::memory_order_release); }
+
+        Result<std::size_t> read(std::span<std::byte> out) override {
+            if (armed_.load(std::memory_order_acquire)) {
+                cancel_.store(true, std::memory_order_release);
+            }
+            return inner_.read(out);
+        }
+
+        VoidResult seek(std::uint64_t offset) override { return inner_.seek(offset); }
+        Result<std::uint64_t> tell() const override { return inner_.tell(); }
+        Result<std::uint64_t> size() const override { return inner_.size(); }
+
+    private:
+        MemoryStream inner_;
+        std::atomic<bool>& cancel_;
+        std::atomic<bool> armed_{false};
+    };
+
+    constexpr std::uint8_t kKdfLog = 4u;
+    const std::array<std::uint8_t, 16> salt = {
+        0x31u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u, 0x37u, 0x38u,
+        0x39u, 0x3Au, 0x3Bu, 0x3Cu, 0x3Du, 0x3Eu, 0x3Fu, 0x40u,
+    };
+    const std::array<std::uint8_t, 16> iv = {
+        0x41u, 0x42u, 0x43u, 0x44u, 0x45u, 0x46u, 0x47u, 0x48u,
+        0x49u, 0x4Au, 0x4Bu, 0x4Cu, 0x4Du, 0x4Eu, 0x4Fu, 0x50u,
+    };
+    std::vector<std::byte> ciphertext(65536u, std::byte{0x5Cu});
+
+    auto buf = make_rar5_prefix();
+    append_main_header(buf);
+    // Encrypted entry WITHOUT password_check so verify_password() must probe-decode.
+    append_encrypted_stored_file(buf, "nocheck.bin", ciphertext, ciphertext.size(), kKdfLog, salt, iv, std::nullopt);
+    append_end_header(buf);
+
+    // 1. Pre-cancelled flag stops immediately.
+    {
+        OpenOptions opts;
+        opts.password = "pw";
+        auto arch = Archive::open(std::make_shared<MemoryStream>(buf), opts);
+        CHECK(arch.has_value());
+        std::atomic<bool> cancel{true};
+        auto res = arch->verify_password(&cancel);
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::Cancelled);
+    }
+
+    // 2. Mid-probe cancellation during stream read propagates Cancelled.
+    {
+        std::atomic<bool> cancel{false};
+        auto stream = std::make_shared<MidReadCancelStream>(buf, cancel);
+        OpenOptions opts;
+        opts.password = "pw";
+        auto arch = Archive::open(stream, opts);
+        CHECK(arch.has_value());
+        stream->arm();
+        auto res = arch->verify_password(&cancel);
+        CHECK(cancel.load(std::memory_order_acquire));
+        CHECK(!res.has_value());
+        CHECK_EQ(res.error().code, ErrorCode::Cancelled);
+    }
+}
+
 UNRARUN_TEST_MAIN()
